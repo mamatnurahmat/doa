@@ -6,27 +6,37 @@ Konfigurasi: ~/.doa/.env (inline, satu file) · override sekali jalan: doa -c KE
   doa doctor                               cek konfigurasi, kredensial, buildx, Temporal
   doa tunnel                               port-forward frontend Temporal (kubectl)
   doa worker                               jalankan worker
-  doa build <repo> <ref> [--rebuild] [--follow]   mulai build async → workflow id
+  doa build <repo> <ref> [--rebuild] [--local] [--follow]   mulai build async → workflow id
+                                           (default Docker Build Cloud; --local = build di worker)
   doa follow|status <workflow-id>          ikuti / lihat progres build
   doa list                                 build terakhir
+  doa quota [--days N]                     perkiraan pemakaian & kuota Docker Build Cloud
+  doa api [--listen HOST:PORT]             server HTTP untuk CLI mode klien (dijalankan di cluster)
+
+Mode klien: isi DOA_API_URL + DOA_API_TOKEN → build/follow/status/list/quota lewat HTTP saja
+(tanpa Temporal, tunnel, worker, buildx, atau token GitHub/Docker Hub di mesin ini).
 """
 from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import dataclasses
 import getpass
 import json
 import os
+import signal
 import subprocess
 import sys
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 from . import __version__, config
+from .client import ApiError
 from .config import ConfigError, settings
 from .models import BuildRequest
+from .service import RequestError
 
 
 def _ts() -> str:
@@ -34,11 +44,11 @@ def _ts() -> str:
 
 
 async def connect():
-    from temporalio.client import Client
+    from .service import connect_temporal
 
     s = settings()
     try:
-        return await Client.connect(s.temporal_address, namespace=s.temporal_namespace)
+        return await connect_temporal()
     except Exception as e:  # noqa: BLE001
         sys.exit(f"❌ Tidak bisa konek Temporal {s.temporal_address} ({e}). Jalankan `doa tunnel` dulu.")
 
@@ -98,6 +108,17 @@ def cmd_config(a: argparse.Namespace) -> None:
         print("  lanjut: doa doctor")
 
 
+# ───────────────────────── mode klien (HTTP) ─────────────────────────
+def _api():
+    """ApiClient bila mode klien (DOA_API_URL diisi), selain itu None (Temporal langsung)."""
+    s = settings()
+    if not s.api_url:
+        return None
+    from .client import ApiClient
+
+    return ApiClient(s.api_url, config.values().get("DOA_API_TOKEN", ""))
+
+
 # ───────────────────────── doctor ─────────────────────────
 async def cmd_doctor(_a: argparse.Namespace) -> None:
     from . import remote
@@ -110,14 +131,34 @@ async def cmd_doctor(_a: argparse.Namespace) -> None:
         ok &= passed
         print(f"{'✔' if passed else '✖'} {label}{(' — ' + detail) if detail else ''}")
 
+    api = _api()
     p = config.env_file()
-    if os.name == "nt":                        # Windows: izin file mengikuti folder profil pengguna
+    miss = config.missing_required(client=bool(api))
+    if not p.exists() and not miss:            # container/CI: semua nilai dari environment
+        print(f"○ file konfigurasi {p} — tidak ada (konfigurasi dari environment)")
+    elif os.name == "nt":                      # Windows: izin file mengikuti folder profil pengguna
         line(p.exists(), f"file konfigurasi {p}", "ada" if p.exists() else "belum ada (doa config init)")
     else:
         mode = oct(p.stat().st_mode & 0o777) if p.exists() else "-"
         line(p.exists() and mode == "0o600", f"file konfigurasi {p}", f"mode {mode}")
-    miss = config.missing_required()
     line(not miss, "key wajib", ", ".join(miss) if miss else "lengkap")
+
+    if api:
+        from .client import ApiError
+
+        try:
+            h = await asyncio.to_thread(api.health)
+            line(True, f"API {s.api_url}", f"doa api {h.get('version', '?')}")
+        except ApiError as e:
+            line(False, f"API {s.api_url}", str(e)[:140])
+        try:
+            await asyncio.to_thread(api.list, 1)
+            line(True, "token API (DOA_API_TOKEN)", "diterima")
+        except ApiError as e:
+            line(False, "token API (DOA_API_TOKEN)", str(e)[:140])
+        print("ℹ mode klien: worker, tunnel, buildx, Docker, dan token GitHub/Docker Hub tidak diperlukan di mesin ini")
+        sys.exit(0 if ok else 1)
+
     try:
         out = subprocess.run([s.buildx_bin, "create", "--help"], capture_output=True, text=True, timeout=20)
         line('"cloud"' in out.stdout + out.stderr, f"buildx driver cloud ({s.buildx_bin})")
@@ -127,6 +168,17 @@ async def cmd_doctor(_a: argparse.Namespace) -> None:
         line(subprocess.run(["docker", "--version"], capture_output=True).returncode == 0, "docker CLI")
     except OSError:
         line(False, "docker CLI", "tidak ditemukan")
+    try:
+        r = subprocess.run(["docker", "info", "--format", "{{.ServerVersion}}"], capture_output=True, text=True,
+                           timeout=20)
+        daemon_ok = r.returncode == 0
+        detail = f"engine {r.stdout.strip()}" if daemon_ok else (r.stderr.strip().splitlines() or ["tidak aktif"])[-1][:100]
+    except (OSError, subprocess.TimeoutExpired) as e:
+        daemon_ok, detail = False, str(e)[:100]
+    if s.build_mode == "local":
+        line(daemon_ok, "Docker daemon (BUILD_MODE=local)", detail)
+    else:
+        print(f"{'✔' if daemon_ok else '○'} Docker daemon untuk --local (opsional) — {detail}")
     try:
         line(True, "GitHub token", f"login {await asyncio.to_thread(remote.gh_login)}")
     except Exception as e:  # noqa: BLE001
@@ -151,121 +203,134 @@ async def cmd_doctor(_a: argparse.Namespace) -> None:
 
 # ───────────────────────── build ─────────────────────────
 async def cmd_build(a: argparse.Namespace) -> None:
-    from temporalio.common import WorkflowIDConflictPolicy, WorkflowIDReusePolicy
-    from temporalio.exceptions import WorkflowAlreadyStartedError
-
-    from .activities import resolve_source_sync
-    from .workflows import BuildWorkflow
-
     s = settings()
+    mode = "local" if a.local else "cloud" if a.cloud else s.build_mode
+    if mode not in ("cloud", "local"):
+        sys.exit(f"❌ BUILD_MODE tidak dikenal: {mode!r} (pakai cloud atau local)")
     req = BuildRequest(repo=a.repo, ref=a.ref, rebuild=a.rebuild, platform=a.platform or s.platform,
-                       build_args=a.build_arg or [], requested_by=getpass.getuser())
-    src = resolve_source_sync(req)                 # aturan tag sama dengan activity → id = image
-    wf_id = f"build-{src.repo}-{src.ref_id}"
-    client = await connect()
-    try:
-        h = await client.start_workflow(
-            BuildWorkflow.run, req, id=wf_id, task_queue=s.task_queue,
-            id_conflict_policy=WorkflowIDConflictPolicy.FAIL,
-            id_reuse_policy=WorkflowIDReusePolicy.ALLOW_DUPLICATE,
-            memo={"repo": src.full_repo, "ref": src.ref, "sha": src.sha, "image": src.image})
-        print(f"🚀 Build dimulai (async): {src.image}  ({src.full_repo}@{src.ref} {src.sha[:7]})")
-    except WorkflowAlreadyStartedError:
-        h = client.get_workflow_handle(wf_id)
-        print(f"⏳ Build {src.image} sedang berjalan — tidak membuat build ganda.")
-    desc = await h.describe()
-    print(f"   workflow_id = {wf_id}\n   run_id      = {desc.run_id}\n   ikuti       : doa follow {wf_id}")
+                       build_args=a.build_arg or [], requested_by=getpass.getuser(), mode=mode)
+    api = _api()
+    if api:
+        info = await asyncio.to_thread(api.start_build, dataclasses.asdict(req))
+    else:
+        from .service import start_build, validate
+
+        validate(req)
+        info = await start_build(await connect(), req)
+    where = "Docker Build Cloud" if info["mode"] == "cloud" else "worker (lokal)"
+    if info["started"]:
+        print(f"🚀 Build dimulai (async, {where}): {info['image']}  ({info['repo']}@{info['ref']} {info['sha'][:7]})")
+    else:
+        print(f"⏳ Build {info['image']} sedang berjalan — tidak membuat build ganda.")
+    print(f"   workflow_id = {info['workflow_id']}\n   run_id      = {info['run_id']}\n"
+          f"   ikuti       : doa follow {info['workflow_id']}")
     if a.follow:
-        await follow(client, wf_id)
+        await follow(info["workflow_id"])
 
 
 # ───────────────────────── follow / status / list ─────────────────────────
-async def _progress(h) -> dict | None:
-    from .workflows import BuildWorkflow
-    try:
-        return await h.query(BuildWorkflow.progress)
-    except Exception:  # noqa: BLE001 — worker mati / belum ada task
-        return None
+def new_lines(prev: list[str], cur: list[str]) -> list[str]:
+    """Baris tail heartbeat yang belum dicetak: cari tumpang-tindih akhir `prev` dengan awal `cur`."""
+    for k in range(min(len(prev), len(cur)), 0, -1):
+        if prev[-k:] == cur[:k]:
+            return cur[k:]
+    return list(cur)
 
 
-async def _heartbeat(client, desc) -> dict | None:
-    for pa in desc.raw_description.pending_activities:
-        if pa.heartbeat_details.payloads:
-            vals = await client.data_converter.decode(pa.heartbeat_details.payloads)
-            if vals and isinstance(vals[0], dict):
-                return {"activity": pa.activity_type.name, "attempt": pa.attempt, **vals[0]}
-    return None
+async def _status_fetcher(wf_id: str):
+    api = _api()
+    if api:
+        return api, lambda: asyncio.to_thread(api.status, wf_id)
+    from .service import build_status
+
+    client = await connect()
+    return None, lambda: build_status(client, wf_id)
 
 
-async def follow(client, wf_id: str, interval: float = 3.0) -> None:
-    from temporalio.client import WorkflowExecutionStatus, WorkflowFailureError
-
-    from .workflows import BuildWorkflow
-
+async def follow(wf_id: str, interval: float = 3.0) -> None:
+    api, fetch = await _status_fetcher(wf_id)
     s = settings()
     printed: set = set()
     log_pos: dict[str, int] = {}
-    last_hb = ""
+    prev_tail: list[str] = []
+    last_step = ""
     while True:
-        h = client.get_workflow_handle(wf_id)
-        desc = await h.describe()
-        prog = await _progress(h)
-        for i, st in enumerate((prog or {}).get("steps", [])):
-            if (i, st["state"]) not in printed:
-                printed.add((i, st["state"]))
-                icon = {"running": "▶", "done": "✔", "failed": "✖"}.get(st["state"], "•")
-                print(f"[{_ts()}] {icon} {st['step']:<15} {st['state']:<8} {st.get('note', '')}", flush=True)
-        log = s.log_dir / wf_id / f"{desc.run_id}.log"
-        if log.exists():                           # worker di mesin yang sama → log lengkap
+        st = await fetch()
+        for i, step in enumerate((st.get("progress") or {}).get("steps", [])):
+            if (i, step["state"]) not in printed:
+                printed.add((i, step["state"]))
+                icon = {"running": "▶", "done": "✔", "failed": "✖"}.get(step["state"], "•")
+                print(f"[{_ts()}] {icon} {step['step']:<15} {step['state']:<8} {step.get('note', '')}", flush=True)
+        log = s.log_dir / wf_id / f"{st['run_id']}.log"
+        if not api and log.exists():               # worker di mesin yang sama → log lengkap
             with log.open(encoding="utf-8", errors="replace") as f:
                 f.seek(log_pos.get(str(log), 0))
                 for ln in f.read().splitlines():
                     print(f"    │ {ln}", flush=True)
                 log_pos[str(log)] = f.tell()
-        else:                                      # worker di tempat lain → ringkasan heartbeat
-            hb = await _heartbeat(client, desc)
-            if hb:
-                ln = f"{hb['activity']} #{hb['attempt']} {hb['elapsed_s']}s · {hb['step']}"
-                if ln != last_hb:
-                    print(f"    │ {ln}", flush=True)
-                    last_hb = ln
-        if desc.status != WorkflowExecutionStatus.RUNNING:
+        elif st.get("heartbeat"):                  # worker di tempat lain → tail dari heartbeat
+            hb = st["heartbeat"]
+            if hb.get("step") != last_step:
+                print(f"    │ ⋯ {hb.get('activity')} #{hb.get('attempt')} {hb.get('elapsed_s')}s · {hb.get('step')}",
+                      flush=True)
+                last_step = hb.get("step")
+            cur = list(hb.get("tail") or [])
+            for ln in new_lines(prev_tail, cur):
+                print(f"    │ {ln}", flush=True)
+            prev_tail = cur
+        if st["status"] != "RUNNING":
             break
         await asyncio.sleep(interval)
 
-    print(f"\n[{_ts()}] status workflow: {desc.status.name}")
-    th = client.get_workflow_handle_for(BuildWorkflow.run, wf_id, run_id=desc.run_id)
-    try:
-        res = await th.result()
-        print(json.dumps(dataclasses.asdict(res), indent=2, ensure_ascii=False))
-    except WorkflowFailureError as e:
-        print(f"❌ {e.cause}")
-        sys.exit(1)
+    print(f"\n[{_ts()}] status workflow: {st['status']}")
+    if st.get("result"):
+        print(json.dumps(st["result"], indent=2, ensure_ascii=False))
+        return
+    err = st.get("error") or {"message": f"workflow {st['status']}", "type": None}
+    print(f"❌ {err['message']}")
+    if err.get("type") == "QuotaExceeded":
+        print("   Kuota Docker Build Cloud habis. Cek sisa menit di dashboard dan ringkasan pemakaian: doa quota")
+        print("   Alternatif tanpa kuota: build di worker → doa build <repo> <ref> --local")
+    sys.exit(1)
 
 
 async def cmd_follow(a: argparse.Namespace) -> None:
-    await follow(await connect(), a.workflow_id, a.interval)
+    await follow(a.workflow_id, a.interval)
 
 
 async def cmd_status(a: argparse.Namespace) -> None:
-    client = await connect()
-    h = client.get_workflow_handle(a.workflow_id)
-    desc = await h.describe()
-    out = {"workflow_id": desc.id, "run_id": desc.run_id, "status": desc.status.name,
-           "start": desc.start_time, "close": desc.close_time, "memo": await desc.memo(),
-           "progress": await _progress(h), "heartbeat": await _heartbeat(client, desc)}
-    print(json.dumps(out, indent=2, ensure_ascii=False, default=str))
+    api, fetch = await _status_fetcher(a.workflow_id)
+    print(json.dumps(await fetch(), indent=2, ensure_ascii=False, default=str))
+
+
+def _local_time(iso: str | None) -> str:
+    return datetime.fromisoformat(iso).astimezone().strftime("%Y-%m-%d %H:%M") if iso else "-"
 
 
 async def cmd_list(a: argparse.Namespace) -> None:
-    client = await connect()
-    n = 0
-    async for wf in client.list_workflows("WorkflowType = 'BuildWorkflow'"):
-        dur = f"{(wf.close_time - wf.start_time).total_seconds():.0f}s" if wf.close_time else "…"
-        print(f"{wf.start_time:%Y-%m-%d %H:%M} {wf.status.name:<11} {dur:>6}  {wf.id}  {wf.run_id}")
-        n += 1
-        if n >= a.limit:
-            break
+    api = _api()
+    if api:
+        rows = await asyncio.to_thread(api.list, a.limit)
+    else:
+        from .service import list_builds
+
+        rows = await list_builds(await connect(), a.limit)
+    for r in rows:
+        dur = f"{r['duration_s']}s" if r.get("duration_s") is not None else "…"
+        print(f"{_local_time(r['start'])} {r['status']:<11} {dur:>6}  {r.get('mode') or '-':<5}  "
+              f"{r['workflow_id']}  {r.get('requested_by') or ''}")
+
+
+# ───────────────────────── quota ─────────────────────────
+async def cmd_quota(a: argparse.Namespace) -> None:
+    api = _api()
+    if api:
+        rep = await asyncio.to_thread(api.quota, a.days)
+    else:
+        from .service import quota_report
+
+        rep = await quota_report(await connect(), a.days)
+    print("\n".join(rep["text"]))
 
 
 # ───────────────────────── worker / tunnel ─────────────────────────
@@ -281,10 +346,16 @@ async def cmd_worker(a: argparse.Namespace) -> None:
         sys.exit(f"❌ key wajib kosong: {', '.join(miss)} (doa config show)")
     client = await connect()
     w = Worker(client, task_queue=s.task_queue, workflows=[BuildWorkflow], activities=ALL,
-               max_concurrent_activities=a.concurrency)
+               max_concurrent_activities=a.concurrency, graceful_shutdown_timeout=timedelta(seconds=a.grace))
+    # SIGTERM (rollout/restart pod): berhenti mengambil tugas baru, tunggu build berjalan maks --grace detik.
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        with contextlib.suppress(NotImplementedError, RuntimeError):   # Windows: tidak ada signal handler
+            loop.add_signal_handler(sig, lambda: asyncio.ensure_future(w.shutdown()))
     print(f"👷 worker aktif · {s.temporal_address} ns={s.temporal_namespace} queue={s.task_queue} "
-          f"log={s.log_dir}", flush=True)
+          f"log={s.log_dir} grace={a.grace}s", flush=True)
     await w.run()
+    print("👷 worker berhenti", flush=True)
 
 
 def cmd_tunnel(_a: argparse.Namespace) -> None:
@@ -335,6 +406,10 @@ def build_parser() -> argparse.ArgumentParser:
     b.add_argument("--platform", help="default BUILD_PLATFORM")
     b.add_argument("--build-arg", action="append", metavar="KEY=VALUE")
     b.add_argument("--follow", action="store_true", help="langsung ikuti progres")
+    bm = b.add_mutually_exclusive_group()
+    bm.add_argument("--local", action="store_true",
+                    help="build di mesin worker (buildx docker-container) lalu push; tidak memakai kuota Build Cloud")
+    bm.add_argument("--cloud", action="store_true", help="paksa Docker Build Cloud (default, kecuali BUILD_MODE=local)")
 
     f = sub.add_parser("follow", help="ikuti progres build")
     f.add_argument("workflow_id")
@@ -348,8 +423,16 @@ def build_parser() -> argparse.ArgumentParser:
 
     w = sub.add_parser("worker", help="jalankan worker")
     w.add_argument("--concurrency", type=int, default=4)
+    w.add_argument("--grace", type=int, default=0,
+                   help="detik menunggu build berjalan saat SIGTERM sebelum dibatalkan (pod: 600)")
 
     sub.add_parser("tunnel", help="port-forward frontend Temporal")
+
+    qt = sub.add_parser("quota", help="perkiraan pemakaian & kuota Docker Build Cloud")
+    qt.add_argument("--days", type=int, default=7, help="jendela waktu (default 7 = retensi Temporal)")
+
+    ap_ = sub.add_parser("api", help="server HTTP untuk CLI mode klien")
+    ap_.add_argument("--listen", help="HOST:PORT (default API_LISTEN)")
     return ap
 
 
@@ -365,10 +448,15 @@ def main(argv: list[str] | None = None) -> None:
         if a.cmd == "tunnel":
             cmd_tunnel(a)
             return
+        if a.cmd == "api":
+            from .api import serve
+
+            serve(a.listen or settings().api_listen)
+            return
         fn = {"doctor": cmd_doctor, "build": cmd_build, "follow": cmd_follow, "status": cmd_status,
-              "list": cmd_list, "worker": cmd_worker}[a.cmd]
+              "list": cmd_list, "worker": cmd_worker, "quota": cmd_quota}[a.cmd]
         asyncio.run(fn(a))
-    except ConfigError as e:
+    except (ConfigError, RequestError, ApiError) as e:
         sys.exit(f"❌ {e}")
     except KeyboardInterrupt:
         print("\n(dihentikan — workflow tetap berjalan di Temporal)")

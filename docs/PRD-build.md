@@ -114,10 +114,11 @@ Key yang dibaca selama build:
 
 | Dibaca oleh | Key |
 |---|---|
-| CLI (`build`) | TEMPORAL_ADDRESS, TEMPORAL_NAMESPACE, TEMPORAL_TASK_QUEUE, GITHUB_ORG, GITHUB_TOKEN, DOCKERHUB_ORG, FE_REPO_MATCH, BUILD_PLATFORM |
+| CLI (`build`) | TEMPORAL_ADDRESS, TEMPORAL_NAMESPACE, TEMPORAL_TASK_QUEUE, GITHUB_ORG, GITHUB_TOKEN, DOCKERHUB_ORG, FE_REPO_MATCH, BUILD_PLATFORM, BUILD_MODE |
 | `resolve_source`, `current_sha` | GITHUB_ORG, GITHUB_TOKEN, DOCKERHUB_ORG, FE_REPO_MATCH |
 | `check_image`, `verify_image` | DOCKERHUB_USER, DOCKERHUB_TOKEN |
 | `cloud_build` | GITHUB_USER, GITHUB_TOKEN, DOCKERHUB_USER, DOCKERHUB_TOKEN, CLOUD_BUILDER, BUILDX_BIN, GIT_CONTEXT, BUILD_MEMORY, BUILD_CPU_PERIOD, BUILD_CPU_QUOTA, BUILD_NETRC, DOA_LOG_DIR |
+| `local_build` | sama dengan `cloud_build` tanpa CLOUD_BUILDER, ditambah LOCAL_BUILDER dan DOCKER_HOST/context Docker aktif |
 
 Konfigurasi dibaca ulang setiap activity berjalan, jadi perubahan `~/.doa/.env` berlaku untuk
 activity berikutnya tanpa restart worker. Override `-c` hanya berlaku di proses yang menerimanya
@@ -257,9 +258,13 @@ flowchart TD
   C1 -- "gagal 3x" --> FAIL
   C1 -- "ImageInfo before" --> D1{"tag ada dan<br/>rebuild = false?"}
   D1 -- ya --> SK(["Completed<br/>status skipped-exists"])
-  D1 -- tidak --> B1["cloud_build<br/>start-to-close 60m · heartbeat 2m · 2 attempt"]
-  B1 -- "ActivityError" --> BF["progress: cloud_build failed<br/>error = penyebab"]
+  D1 -- tidak --> DM{"BuildRequest.mode"}
+  DM -- "cloud (default)" --> B1["cloud_build<br/>Docker Build Cloud<br/>start-to-close 60m · heartbeat 2m · 2 attempt"]
+  DM -- "local (--local)" --> B2["local_build<br/>buildx docker-container di worker<br/>timeout & retry sama"]
+  B1 -- "ActivityError" --> BF["progress: langkah build failed<br/>error = penyebab · memo outcome"]
+  B2 -- "ActivityError" --> BF
   BF --> FAIL
+  B2 -- "BuildOutput" --> V1
   B1 -- "BuildOutput" --> V1["verify_image<br/>timeout 1m · 6 attempt"]
   V1 -- "gagal 6x" --> FAIL
   V1 -- "ImageInfo after" --> D2{"REF branch?<br/>ref_id berbeda dari REF"}
@@ -436,6 +441,40 @@ $ <buildx> build --builder cloud-acme-default-builder --progress=plain --no-cach
 
 Setiap attempt menulis ke file yang sama (satu file per run) dengan header `attempt=N`.
 
+### 6.6 Mode lokal (`local_build`)
+
+Docker Build Cloud tetap default. Mode lokal dipakai bila diminta per build (`doa build … --local`)
+atau untuk semua build (`BUILD_MODE=local`), misalnya saat kuota Build Cloud habis. Build berjalan
+di mesin worker, lalu image di-push ke Docker Hub yang sama.
+
+```mermaid
+flowchart TD
+  M{"mode build"} -- "cloud (default)" --> C1["builder cloud-ORG-BUILDER<br/>buildx create --driver cloud ORG/BUILDER"]
+  M -- "local" --> L0["DOCKER_HOST = context Docker aktif<br/>(dibaca sebelum DOCKER_CONFIG diganti)"]
+  L0 --> L1["builder LOCAL_BUILDER (doa-local)<br/>buildx create --driver docker-container<br/>--driver-opt memory · cpu-period · cpu-quota"]
+  L1 --> L2["container buildx_buildkit_doa-local0<br/>dibuat sekali, dipakai ulang"]
+  C1 --> B["buildx build --push<br/>git context + secret yang sama"]
+  L2 --> B
+  B --> R[("Docker Hub")]
+```
+
+| Aspek | `cloud_build` (default) | `local_build` |
+|---|---|---|
+| Tempat build | Docker Build Cloud | mesin worker (Docker Desktop / OrbStack / Docker Engine) |
+| Builder | `cloud-<org>-<builder>`, driver `cloud` | `LOCAL_BUILDER` (default `doa-local`), driver `docker-container` |
+| Batas resource | flag `--memory/--cpu-*` (paritas bq) | `--driver-opt` saat builder dibuat (berlaku untuk container baru) |
+| Kuota Build Cloud | terpakai; pesan kuota → `QuotaExceeded` | tidak terpakai; tidak ada deteksi kuota |
+| `linux/amd64` di Apple Silicon | native di cloud | emulasi (QEMU bawaan image BuildKit), lebih lambat |
+| Syarat | akses org Build Cloud | Docker daemon berjalan di mesin worker |
+| Memo | `build_min` | `local_min` (dihitung terpisah di `doa quota`) |
+| Langkah di progress / log | `cloud_build` / `=== doa cloud_build …` | `local_build` / `=== doa local_build …` |
+
+Login Docker Hub, secret build, build-arg, argumen git context, tag, `verify_image`, dan aturan retry
+sama dengan mode cloud. Uji 2026-12-20 di Mac Apple Silicon (OrbStack), dengan push diarahkan ke
+alamat yang tidak bisa menerima image: build pertama 57 detik (termasuk menyiapkan container
+BuildKit), build kedua 6 detik dengan builder yang sama. Push ke Docker Hub sungguhan pada mode
+lokal belum diuji.
+
 ## 7. Fase 4 — verifikasi & cek ref
 
 - `verify_image` memastikan tag ada dan `tag_last_pushed` ≥ awal workflow − 2 menit (toleransi
@@ -600,6 +639,8 @@ Verifikasi POC: 0 token ditemukan di file log dan di 35 event history.
 | Token GitHub ditolak | CLI gagal pre-resolve (atau `resolve_source` 3× lalu workflow Failed) | CLI / `doa status` | `doa config set GITHUB_TOKEN`, `doa doctor` |
 | Docker Hub 401 | `check_image` 3× lalu workflow Failed | `doa follow` exit 1 | perbarui DOCKERHUB_TOKEN, `doa doctor` |
 | Builder cloud tak bisa dibuat | `BuildFailed`, tanpa retry | progress cloud_build failed | cek akses akun ke org builder |
+| Docker daemon tidak aktif (mode lokal) | `gagal membuat builder lokal …`, `BuildFailed` tanpa retry | progress local_build failed; `doa doctor` baris Docker daemon | jalankan Docker Desktop / OrbStack / Docker Engine, lalu build lagi |
+| Kuota menit Docker Build Cloud habis | `QuotaExceeded` (non-retryable), satu attempt, sekitar 1 detik. Progress `cloud_build failed` dengan pesan kuota, memo `outcome=quota` | `doa follow` menampilkan petunjuk `doa quota`; `doa quota` menampilkan run yang terhenti | cek sisa menit di dashboard, isi ulang atau tunggu reset bulanan, lalu `doa build` lagi dengan ref yang sama |
 | Dockerfile / compile error | `BuildFailed`, tanpa retry | log build + error tail | perbaiki repo, jalankan lagi |
 | TLS handshake / i/o timeout | `TransientBuildError`, attempt 2 setelah 30 detik | log berisi 2 header attempt | tunggu; bila gagal lagi, ulang manual |
 | Worker mati di tengah build | heartbeat 2 m terlewati → attempt 2 di worker lain/berikutnya | `doa status` (attempt 2) | hidupkan worker; build dimulai ulang dari awal |
@@ -621,6 +662,9 @@ Verifikasi POC: 0 token ditemukan di file log dan di 35 event history.
 | Log lengkap hanya di host worker | `follow` dari host lain hanya ringkasan | v0.3/0.4: unggah log / Loki |
 | Tidak ada `doa cancel` | Pembatalan lewat Temporal CLI/UI | v0.2 |
 | Login Docker Hub API per pemanggilan | Tambahan permintaan ke API | cache JWT per activity |
+| Sisa menit Docker Build Cloud tidak ada di API | `doa quota` hanya perkiraan dari build yang selesai dan masih ada di riwayat Temporal (retensi 7 hari) | pantau dashboard; bila Docker menyediakan API usage, pakai untuk angka resmi |
+| Pola pesan kuota belum dari contoh asli | Deteksi memakai frasa tebakan (`build minutes`, `quota exceeded`, dan lain-lain); pesan yang tidak cocok jatuh ke `BuildFailed` | catat pesan asli saat kejadian pertama, lalu perbarui `QUOTA_HINTS` |
+| Tidak ada fallback otomatis saat kuota habis | Build berhenti; pindah ke build lokal harus manual (`--local`) | keputusan tim: fallback otomatis ke `local_build`, atau tunggu-lalu-coba (timer Temporal) |
 
 ## 14. Glosarium
 

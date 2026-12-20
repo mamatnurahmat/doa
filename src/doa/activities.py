@@ -11,9 +11,11 @@ import asyncio
 import os
 import re
 import shutil
+import subprocess
 import tempfile
 import time
 from collections import deque
+from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -29,8 +31,21 @@ TRANSIENT = (
     "502 Bad Gateway", "503 Service Unavailable", "504 Gateway", "unexpected EOF",
     "failed to fetch oauth token", "Client.Timeout", "context canceled",
 )
+# Pesan kuota Docker Build Cloud belum tercatat dari contoh asli (teks dikirim server Docker,
+# bukan binary buildx). Daftar ini tebakan awal: tambahkan frasa baru setelah pesan asli terlihat di log.
+QUOTA_HINTS = ("build minutes", "minutes exhausted", "out of minutes", "quota exceeded",
+               "usage limit", "payment required", "402 payment")
 STEP_RE = re.compile(r"^#\d+ ([^\d\s].*)")
 STEP_SKIP = ("DONE", "CACHED", "ERROR", "sha256:", "resolve ", "...")
+
+
+def quota_line(lines) -> str:
+    """Baris pesan kuota dari 5 baris terakhir output buildx; "" bila bukan kuota.
+    Hanya baris akhir yang diperiksa agar kata di log build biasa tidak salah dianggap kuota."""
+    for line in list(lines)[-5:]:
+        if any(h in line.lower() for h in QUOTA_HINTS):
+            return line.strip()[:200]
+    return ""
 
 
 # ───────────────────────── resolve & image ─────────────────────────
@@ -89,9 +104,22 @@ async def verify_image(req: VerifyRequest) -> ImageInfo:
     return info
 
 
-# ───────────────────────── cloud build ─────────────────────────
-def builder_name(s: Settings) -> str:
+# ───────────────────────── build: cloud (default) / lokal ─────────────────────────
+def builder_name(s: Settings, mode: str = "cloud") -> str:
+    if mode == "local":
+        return s.local_builder
     return "cloud-" + s.cloud_builder.replace("/", "-")
+
+
+def builder_create_argv(s: Settings, mode: str = "cloud") -> list[str]:
+    """Perintah membuat builder bila belum ada di DOCKER_CONFIG sementara."""
+    if mode == "local":
+        # batas resource builder lokal dipasang lewat --driver-opt (opsi resmi driver docker-container)
+        return [s.buildx_bin, "create", "--name", s.local_builder, "--driver", "docker-container",
+                "--driver-opt", f"memory={s.build_memory}",
+                "--driver-opt", f"cpu-period={s.build_cpu_period}",
+                "--driver-opt", f"cpu-quota={s.build_cpu_quota}"]
+    return [s.buildx_bin, "create", "--driver", "cloud", "--name", builder_name(s), s.cloud_builder]
 
 
 def build_argv(spec: BuildSpec, s: Settings) -> list[str]:
@@ -100,8 +128,9 @@ def build_argv(spec: BuildSpec, s: Settings) -> list[str]:
         context = f"git@github.com:{src.full_repo}.git#{src.ref}"
     else:
         context = f"https://github.com/{src.full_repo}.git#{src.ref}"
-    argv = [s.buildx_bin, "build", "--builder", builder_name(s), "--progress=plain", "--no-cache",
-            "--memory", s.build_memory, "--cpu-period", s.build_cpu_period, "--cpu-quota", s.build_cpu_quota]
+    argv = [s.buildx_bin, "build", "--builder", builder_name(s, spec.mode), "--progress=plain", "--no-cache"]
+    if spec.mode != "local":            # sama dengan bq; di mode lokal batas resource ada di builder
+        argv += ["--memory", s.build_memory, "--cpu-period", s.build_cpu_period, "--cpu-quota", s.build_cpu_quota]
     if spec.platform:
         argv += ["--platform", spec.platform]
     if s.git_context != "ssh":
@@ -124,6 +153,22 @@ def build_argv(spec: BuildSpec, s: Settings) -> list[str]:
     return argv
 
 
+def docker_host(env: dict) -> str:
+    """Endpoint Docker daemon dari context aktif pengguna.
+
+    Build memakai DOCKER_CONFIG sementara (login terpisah dari config pengguna), sehingga context
+    Docker pengguna (mis. Docker Desktop, OrbStack) tidak terbaca. Alamatnya dibawa lewat DOCKER_HOST.
+    """
+    if env.get("DOCKER_HOST"):
+        return env["DOCKER_HOST"]
+    try:
+        out = subprocess.run(["docker", "context", "inspect", "--format", "{{.Endpoints.docker.Host}}"],
+                             capture_output=True, text=True, timeout=20, env=env)
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+    return out.stdout.strip() if out.returncode == 0 else ""
+
+
 async def _exec(argv: list[str], env: dict, emit, stdin: str | None = None) -> int:
     proc = await asyncio.create_subprocess_exec(
         *argv, env=env, stdin=asyncio.subprocess.PIPE if stdin is not None else None,
@@ -134,14 +179,16 @@ async def _exec(argv: list[str], env: dict, emit, stdin: str | None = None) -> i
     return proc.returncode
 
 
-@activity.defn
-async def cloud_build(spec: BuildSpec) -> BuildOutput:
+async def _build(spec: BuildSpec) -> BuildOutput:
     s = settings()
     info = activity.info()
+    local = spec.mode == "local"
     gh_user, gh_token = secret("GITHUB_USER"), secret("GITHUB_TOKEN")
     hub_user, hub_token = secret("DOCKERHUB_USER"), secret("DOCKERHUB_TOKEN")
-    secret("CLOUD_BUILDER")
-    argv, builder = build_argv(spec, s), builder_name(s)
+    if not local:
+        secret("CLOUD_BUILDER")
+    argv, builder = build_argv(spec, s), builder_name(s, spec.mode)
+    host = await asyncio.to_thread(docker_host, dict(os.environ)) if local else ""
 
     log_path = s.log_dir / info.workflow_id / f"{info.workflow_run_id}.log"
     log_path.parent.mkdir(parents=True, exist_ok=True)
@@ -153,6 +200,8 @@ async def cloud_build(spec: BuildSpec) -> BuildOutput:
     tmp = tempfile.mkdtemp(prefix="doa-")
     env = {**os.environ, "DOCKER_CONFIG": tmp, "GITHUB_USER": gh_user,
            "GITHUB_TOKEN": gh_token, "GIT_AUTH_TOKEN": gh_token}
+    if host:
+        env["DOCKER_HOST"] = host
 
     with log_path.open("a", encoding="utf-8") as log:
         def emit(line: str) -> None:
@@ -161,6 +210,8 @@ async def cloud_build(spec: BuildSpec) -> BuildOutput:
             line = line.rstrip("\n")
             log.write(line + "\n")
             log.flush()
+            if s.log_stdout:                     # worker di container: log ikut ke stdout (kubectl logs / Loki)
+                print(f"[{info.workflow_id}] {line}", flush=True)
             tail.append(line)
             state["lines"] += 1
             m = STEP_RE.match(line)
@@ -174,8 +225,10 @@ async def cloud_build(spec: BuildSpec) -> BuildOutput:
                                     "log": str(log_path)})
                 await asyncio.sleep(5)
 
-        emit(f"=== doa cloud_build attempt={info.attempt} {datetime.now(timezone.utc).isoformat()} "
+        emit(f"=== doa {spec.mode}_build attempt={info.attempt} {datetime.now(timezone.utc).isoformat()} "
              f"image={spec.source.image} sha={spec.source.sha[:7]}")
+        if local:
+            emit(f"🖥  build lokal di worker · builder {builder} · docker host {host or '(default)'}")
         hb = asyncio.create_task(heartbeat())
         rc = 1
         try:
@@ -184,11 +237,15 @@ async def cloud_build(spec: BuildSpec) -> BuildOutput:
                 raise ApplicationError("docker login Docker Hub gagal", type="TransientBuildError")
             state["step"] = "ensure builder"
             if await _exec([s.buildx_bin, "inspect", builder], env, lambda _l: None) != 0:
-                emit(f"🔧 buildx create --driver cloud --name {builder} {s.cloud_builder}")
-                if await _exec([s.buildx_bin, "create", "--driver", "cloud", "--name", builder, s.cloud_builder],
-                               env, emit) != 0:
-                    raise ApplicationError(f"gagal membuat builder cloud {s.cloud_builder}", type="BuildFailed",
-                                           non_retryable=True)
+                create = builder_create_argv(s, spec.mode)
+                emit("🔧 " + " ".join(["buildx", *create[1:]]))
+                if await _exec(create, env, emit) != 0:
+                    q = "" if local else quota_line(tail)
+                    if q:
+                        raise ApplicationError(f"kuota Docker Build Cloud habis: {q}", type="QuotaExceeded",
+                                               non_retryable=True)
+                    what = f"lokal {builder} (Docker daemon berjalan?)" if local else f"cloud {s.cloud_builder}"
+                    raise ApplicationError(f"gagal membuat builder {what}", type="BuildFailed", non_retryable=True)
             state["step"] = "buildx build"
             emit("$ " + " ".join(["<buildx>", *argv[1:]]))
             proc = await asyncio.create_subprocess_exec(
@@ -211,6 +268,11 @@ async def cloud_build(spec: BuildSpec) -> BuildOutput:
             emit(f"=== selesai rc={rc} durasi={time.monotonic() - t0:.0f}s")
 
     if rc != 0:
+        q = "" if local else quota_line(tail)
+        if q:
+            raise ApplicationError(f"kuota Docker Build Cloud kemungkinan habis: {q}",
+                                   {"tail": list(tail), "log": str(log_path)},
+                                   type="QuotaExceeded", non_retryable=True)
         text = "\n".join(tail)
         transient = any(p in text for p in TRANSIENT)
         raise ApplicationError(
@@ -223,4 +285,16 @@ async def cloud_build(spec: BuildSpec) -> BuildOutput:
                        log_path=str(log_path), log_lines=state["lines"], argv=" ".join(["<buildx>", *argv[1:]]))
 
 
-ALL = [resolve_source, current_sha, check_image, cloud_build, verify_image]
+@activity.defn
+async def cloud_build(spec: BuildSpec) -> BuildOutput:
+    """Build di Docker Build Cloud lalu push (default)."""
+    return await _build(replace(spec, mode="cloud"))
+
+
+@activity.defn
+async def local_build(spec: BuildSpec) -> BuildOutput:
+    """Build di mesin worker (buildx driver docker-container) lalu push ke Docker Hub."""
+    return await _build(replace(spec, mode="local"))
+
+
+ALL = [resolve_source, current_sha, check_image, cloud_build, local_build, verify_image]

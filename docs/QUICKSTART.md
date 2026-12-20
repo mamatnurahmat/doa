@@ -46,6 +46,19 @@ flowchart LR
   laptop Anda atau di server bersama tim.
 - **Kredensial** (token) disimpan hanya di satu file di komputer Anda: `~/.doa/.env`.
 
+> **Jalan pintas: mode klien.** Bila tim Anda sudah menjalankan worker dan API doa di server
+> ([DEPLOY.md](DEPLOY.md)), Anda cukup memasang doa (Langkah 1–2), lalu minta **URL API** dan
+> **token API** ke admin:
+>
+> ```bash
+> doa config set DOA_API_URL=https://<alamat-dari-admin>/doa
+> doa config set DOA_API_TOKEN          # tempel token, tidak terlihat di layar
+> doa doctor
+> doa build <repo> <branch-atau-tag> --follow
+> ```
+>
+> Langkah 3–6 (token GitHub/Docker Hub, tunnel, worker) tidak diperlukan.
+
 ## 2. Yang perlu disiapkan
 
 ### Akun
@@ -121,6 +134,7 @@ Yang dipasang:
 
 - **Docker** (Docker Desktop atau Docker Engine): menyediakan perintah `docker` dan plugin
   `buildx` versi **0.37 atau lebih baru**, yang punya *driver cloud* untuk Docker Build Cloud.
+  Bila ingin build di mesin sendiri (`--local`), Docker juga harus dalam keadaan berjalan.
 - **uv**: pemasang program Python. uv juga mengunduh Python 3.11+ sendiri bila belum ada, jadi
   Anda tidak perlu memasang Python terpisah.
 - **kubectl**: hanya untuk **Cara B**.
@@ -236,7 +250,7 @@ Tutup terminal, buka lagi, lalu cek:
 doa --version
 ```
 
-Hasilnya harus seperti `doa 0.1.0`.
+Hasilnya harus seperti `doa 0.2.0`.
 
 ## 5. Langkah 3 — buat token
 
@@ -429,6 +443,7 @@ Hal yang perlu diketahui:
 |---|---|
 | Build branch / tag | `doa build REPO REF` |
 | Build ulang walau tag sudah ada | `doa build REPO REF --rebuild` |
+| Build di mesin worker, tanpa kuota Build Cloud | `doa build REPO REF --local` |
 | Langsung ikuti progres | tambahkan `--follow` |
 | Tambah build-arg | `--build-arg KEY=VALUE` (jangan untuk rahasia) |
 | Ikuti build yang berjalan | `doa follow WORKFLOW_ID` |
@@ -437,6 +452,7 @@ Hal yang perlu diketahui:
 | Lihat / ubah pengaturan | `doa config show` · `doa config set KEY=VALUE` |
 | Ubah nilai untuk satu perintah saja | `doa -c BUILD_MEMORY=8g build …` |
 | Cek kesiapan | `doa doctor` |
+| Perkiraan pemakaian & kuota Docker Build Cloud | `doa quota` |
 
 Log build lengkap tersimpan di `~/.doa/logs/<workflow_id>/` pada komputer yang menjalankan worker.
 
@@ -471,6 +487,8 @@ Setelah menghapus, cabut juga token yang tidak dipakai lagi di halaman token Git
 | Build diam di status RUNNING tanpa langkah | tidak ada worker yang aktif pada antrean | jalankan `doa worker`, atau cek `TEMPORAL_TASK_QUEUE` sama dengan worker |
 | `docker login Docker Hub gagal` | token Docker Hub salah/kedaluwarsa | buat token baru, `doa config set DOCKERHUB_TOKEN` |
 | `gagal membuat builder cloud` | akun tidak punya akses ke builder organisasi | minta admin menambahkan Anda ke organisasi Docker / Build Cloud |
+| `QuotaExceeded` / `kuota Docker Build Cloud habis` | menit build bulan ini sudah habis | jalankan `doa quota` untuk ringkasan dan link dashboard; isi ulang menit atau tunggu reset bulanan, lalu build lagi, atau build di worker dengan `--local` |
+| `gagal membuat builder lokal doa-local` | Docker belum berjalan di mesin worker | jalankan Docker Desktop / OrbStack / Docker Engine; cek baris Docker daemon di `doa doctor` |
 | `buildx exit 1` | error di Dockerfile atau kode aplikasi | baca log di `~/.doa/logs/…`; perbaiki repo, jalankan lagi |
 | Simbol ✔/✖ tampil sebagai kotak (Windows) | terminal lama | pakai Windows Terminal |
 | `HTTP 404` saat `doa build` | nama repo atau branch/tag salah, atau token tak punya akses | cek ejaan; pastikan token bisa membaca repo |

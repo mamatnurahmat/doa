@@ -12,6 +12,7 @@ class BuildRequest:
     platform: str = "linux/amd64"
     build_args: list[str] = field(default_factory=list)
     requested_by: str = ""
+    mode: str = "cloud"             # cloud (Docker Build Cloud, default) | local (build di mesin worker)
 
 
 @dataclass
@@ -41,6 +42,7 @@ class BuildSpec:
     source: SourceInfo
     platform: str
     build_args: list[str]
+    mode: str = "cloud"
 
 
 @dataclass

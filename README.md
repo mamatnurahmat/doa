@@ -15,6 +15,15 @@ Dokumentasi:
   untuk macOS, Windows, dan Linux.
 - Spesifikasi produk: [docs/PRD.md](docs/PRD.md).
 - Rincian proses `doa build` beserta diagram workflow: [docs/PRD-build.md](docs/PRD-build.md).
+- Worker & API di Kubernetes, plus CLI mode klien (cukup `DOA_API_URL` + `DOA_API_TOKEN`):
+  [docs/DEPLOY.md](docs/DEPLOY.md).
+
+### Dua cara memakai doa
+
+| Mode | Yang dibutuhkan di laptop | Cocok untuk |
+|---|---|---|
+| **Klien** (`DOA_API_URL` diisi) | `doa` + token API | pengguna sehari-hari; worker & kredensial ada di cluster |
+| **Langsung** (default) | Temporal (`doa tunnel`), token GitHub/Docker Hub, buildx; worker sendiri bila perlu | admin, pengembangan doa |
 
 ## Instalasi
 
@@ -48,9 +57,11 @@ doa tunnel                                      # bila frontend Temporal hanya C
 doa worker                                      # worker task queue build-release
 
 doa build api-gateway develop --rebuild         # async → cetak workflow id
+doa build api-gateway develop --local           # build di worker (tanpa kuota Build Cloud), lalu push
 doa follow build-api-gateway-9b838f4            # langkah + log buildx sampai selesai
 doa status build-api-gateway-9b838f4            # JSON: progress + heartbeat
 doa list                                        # build terakhir
+doa quota                                       # perkiraan pemakaian & kuota Docker Build Cloud
 doa -c BUILD_MEMORY=8g build api-gateway v1.2.3 # override inline sekali jalan
 ```
 

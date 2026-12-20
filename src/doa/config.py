@@ -38,6 +38,7 @@ SECTIONS = {
     "registry": "Docker Hub",
     "build": "Build (Docker Build Cloud)",
     "runtime": "Runtime",
+    "api": "API HTTP (mode klien & server `doa api`)",
 }
 
 KEYS: list[Key] = [
@@ -54,6 +55,9 @@ KEYS: list[Key] = [
     Key("DOCKERHUB_USER", "", "registry", "user Docker Hub", required=True),
     Key("DOCKERHUB_TOKEN", "", "registry", "access token Docker Hub", secret=True, required=True),
     Key("CLOUD_BUILDER", "", "build", "endpoint Docker Build Cloud <org>/<builder>", required=True),
+    Key("BUILD_MODE", "cloud", "build", "cloud = Docker Build Cloud (default) | local = build di mesin worker lalu push"),
+    Key("LOCAL_BUILDER", "doa-local", "build", "nama builder buildx lokal (driver docker-container) untuk mode local"),
+    Key("CLOUD_MINUTES_PLAN", "", "build", "kuota menit build per bulan dari paket Docker (untuk `doa quota`; kosong = belum diisi)"),
     Key("BUILDX_BIN", "", "build", "buildx resmi dengan driver cloud (kosong = cari otomatis)"),
     Key("GIT_CONTEXT", "https", "build", "https (secret GIT_AUTH_TOKEN) | ssh (butuh SSH_AUTH_SOCK)"),
     Key("BUILD_PLATFORM", "linux/amd64", "build", "platform default build"),
@@ -63,7 +67,16 @@ KEYS: list[Key] = [
     Key("BUILD_NETRC", "~/.netrc", "build", "file netrc untuk secret build (kosong = tidak dipakai)"),
     Key("FE_REPO_MATCH", "*-fe-*,*-web-*", "build", "pola nama repo frontend (branch development → BRANCH=develop)"),
     Key("DOA_LOG_DIR", "", "runtime", "folder log build (kosong = ~/.doa/logs)"),
+    Key("DOA_LOG_STDOUT", "false", "runtime", "true = log build juga ditulis ke stdout (worker di container)"),
+    Key("DOA_API_URL", "", "api", "mode klien: URL `doa api` (mis. https://<gateway>/doa); bila diisi, "
+        "build/follow/status/list/quota lewat HTTP tanpa Temporal, worker, atau token lain"),
+    Key("DOA_API_TOKEN", "", "api", "mode klien: token Bearer untuk DOA_API_URL", secret=True),
+    Key("API_LISTEN", "0.0.0.0:8080", "api", "server: alamat listen `doa api`"),
+    Key("API_TOKENS", "", "api", "server: token yang diterima, format nama:token[,nama2:token2] (min 16 karakter)",
+        secret=True),
+    Key("API_ALLOWED_MODES", "cloud", "api", "server: mode build yang boleh diminta lewat API (cloud,local)"),
 ]
+CLIENT_REQUIRED = ("DOA_API_URL", "DOA_API_TOKEN")
 KEY_NAMES = [k.name for k in KEYS]
 _BY_NAME = {k.name: k for k in KEYS}
 _overrides: dict[str, str] = {}
@@ -99,7 +112,10 @@ def set_overrides(pairs: list[str]) -> None:
 
 def read_file(path: Path | None = None) -> dict[str, str]:
     p = path or env_file()
-    if not p.is_file():
+    try:
+        if not p.is_file():
+            return {}
+    except OSError:                    # folder tidak bisa dibaca (mis. container read-only) = tidak ada file
         return {}
     return {k: (v or "") for k, v in dotenv_values(p).items() if k in _BY_NAME}
 
@@ -146,6 +162,8 @@ class Settings:
     github_org: str
     registry: str
     cloud_builder: str
+    build_mode: str
+    local_builder: str
     buildx_bin: str
     git_context: str
     platform: str
@@ -155,6 +173,10 @@ class Settings:
     netrc: str
     fe_repo_match: tuple[str, ...]
     log_dir: Path
+    log_stdout: bool = False
+    api_url: str = ""
+    api_listen: str = "0.0.0.0:8080"
+    api_allowed_modes: tuple[str, ...] = ("cloud",)
 
 
 # Lokasi plugin buildx bawaan Docker Desktop / Docker Engine per OS (dicari setelah PATH).
@@ -193,6 +215,8 @@ def settings() -> Settings:
         github_org=v["GITHUB_ORG"],
         registry=v["DOCKERHUB_ORG"],
         cloud_builder=v["CLOUD_BUILDER"],
+        build_mode=(v["BUILD_MODE"] or "cloud").strip().lower(),
+        local_builder=v["LOCAL_BUILDER"] or "doa-local",
         buildx_bin=find_buildx(v["BUILDX_BIN"]),
         git_context=v["GIT_CONTEXT"],
         platform=v["BUILD_PLATFORM"],
@@ -202,7 +226,16 @@ def settings() -> Settings:
         netrc=str(Path(v["BUILD_NETRC"]).expanduser()) if v["BUILD_NETRC"] else "",
         fe_repo_match=tuple(p.strip() for p in v["FE_REPO_MATCH"].split(",") if p.strip()),
         log_dir=Path(v["DOA_LOG_DIR"]).expanduser() if v["DOA_LOG_DIR"] else home() / "logs",
+        log_stdout=_truthy(v["DOA_LOG_STDOUT"]),
+        api_url=v["DOA_API_URL"].strip(),
+        api_listen=v["API_LISTEN"] or "0.0.0.0:8080",
+        api_allowed_modes=tuple(m.strip().lower() for m in v["API_ALLOWED_MODES"].split(",") if m.strip())
+        or ("cloud",),
     )
+
+
+def _truthy(v: str) -> bool:
+    return v.strip().lower() in ("1", "true", "yes", "on")
 
 
 # ───────────────────────── tulis ─────────────────────────
@@ -292,6 +325,9 @@ def migrate(sources: list[dict[str, str]], extra: dict[str, str] | None = None) 
     return write_env(merged)
 
 
-def missing_required(vals: dict[str, str] | None = None) -> list[str]:
+def missing_required(vals: dict[str, str] | None = None, *, client: bool = False) -> list[str]:
+    """Key wajib yang kosong. client=True: mode klien hanya butuh DOA_API_URL + DOA_API_TOKEN."""
     v = vals if vals is not None else values()
+    if client:
+        return [k for k in CLIENT_REQUIRED if not v.get(k)]
     return [k.name for k in KEYS if k.required and not v.get(k.name)]
