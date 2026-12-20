@@ -9,7 +9,12 @@ diikuti dari mana saja memakai **workflow id**.
 - **Migrasi** dari bq: `doa config migrate --from-bq`
 - Kredensial **tidak pernah** masuk input/hasil workflow, history Temporal, argv, maupun log
 
-Spesifikasi lengkap: [docs/PRD.md](docs/PRD.md).
+Dokumentasi:
+
+- **Baru pertama kali?** Ikuti [docs/QUICKSTART.md](docs/QUICKSTART.md): pemasangan langkah demi langkah
+  untuk macOS, Windows, dan Linux.
+- Spesifikasi produk: [docs/PRD.md](docs/PRD.md).
+- Rincian proses `doa build` beserta diagram workflow: [docs/PRD-build.md](docs/PRD-build.md).
 
 ## Instalasi
 

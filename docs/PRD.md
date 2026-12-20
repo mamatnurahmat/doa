@@ -6,6 +6,7 @@
 | Tanggal | 2026-12-20 |
 | Pemilik | @mamatnurahmat |
 | Repo | https://github.com/mamatnurahmat/doa |
+| Dokumen terkait | [PRD-build.md](PRD-build.md) (rincian proses build) · [QUICKSTART.md](QUICKSTART.md) (pemasangan pengguna baru) |
 
 ## 1. Ringkasan
 
