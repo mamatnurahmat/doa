@@ -74,3 +74,13 @@ def test_env_example_lists_every_key_with_dummy_secrets():
     for k in config.KEYS:
         if k.secret:
             assert "dummy" in example[k.name], f"{k.name} di .env.example harus dummy"
+
+
+def test_find_buildx_uses_docker_cli_plugins(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("PATH", "")
+    plugin = tmp_path / ".docker" / "cli-plugins" / "docker-buildx"
+    plugin.parent.mkdir(parents=True)
+    plugin.write_text("")
+    assert config.find_buildx() == str(plugin)
+    assert config.find_buildx("/opt/buildx") == "/opt/buildx"

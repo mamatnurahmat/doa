@@ -111,8 +111,11 @@ async def cmd_doctor(_a: argparse.Namespace) -> None:
         print(f"{'✔' if passed else '✖'} {label}{(' — ' + detail) if detail else ''}")
 
     p = config.env_file()
-    mode = oct(p.stat().st_mode & 0o777) if p.exists() else "-"
-    line(p.exists() and mode == "0o600", f"file konfigurasi {p}", f"mode {mode}")
+    if os.name == "nt":                        # Windows: izin file mengikuti folder profil pengguna
+        line(p.exists(), f"file konfigurasi {p}", "ada" if p.exists() else "belum ada (doa config init)")
+    else:
+        mode = oct(p.stat().st_mode & 0o777) if p.exists() else "-"
+        line(p.exists() and mode == "0o600", f"file konfigurasi {p}", f"mode {mode}")
     miss = config.missing_required()
     line(not miss, "key wajib", ", ".join(miss) if miss else "lengkap")
     try:

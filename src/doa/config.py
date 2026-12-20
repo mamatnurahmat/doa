@@ -157,12 +157,24 @@ class Settings:
     log_dir: Path
 
 
+# Lokasi plugin buildx bawaan Docker Desktop / Docker Engine per OS (dicari setelah PATH).
+BUILDX_PLUGIN_DIRS = (
+    "~/.docker/cli-plugins",
+    "/Applications/Docker.app/Contents/Resources/cli-plugins",     # macOS Docker Desktop
+    "/usr/local/lib/docker/cli-plugins", "/usr/libexec/docker/cli-plugins",
+    "/usr/lib/docker/cli-plugins",                                 # Linux (paket Docker Engine)
+    r"C:\Program Files\Docker\cli-plugins",                        # Windows Docker Desktop
+)
+
+
 def find_buildx(explicit: str = "") -> str:
-    """BUILDX_BIN bila diisi (apa adanya); bila kosong cari ~/.doa/bin, buildx bq, lalu PATH."""
+    """BUILDX_BIN bila diisi (apa adanya); bila kosong cari ~/.doa/bin, buildx bq, PATH,
+    lalu folder plugin Docker (macOS, Linux, Windows)."""
     if explicit:
         return str(Path(explicit).expanduser())
-    cands = [str(home() / "bin" / "docker-buildx"), "~/.build-q/bin/docker-buildx",
-             shutil.which("docker-buildx") or ""]
+    exe = "docker-buildx.exe" if os.name == "nt" else "docker-buildx"
+    cands = [str(home() / "bin" / exe), "~/.build-q/bin/docker-buildx", shutil.which("docker-buildx") or ""]
+    cands += [str(Path(d) / exe) for d in BUILDX_PLUGIN_DIRS]
     for c in cands:
         if c and Path(c).expanduser().is_file():
             return str(Path(c).expanduser())
