@@ -1,0 +1,250 @@
+# PRD — doa (devops anything)
+
+| | |
+|---|---|
+| Status | v0.1 (build) siap dipakai · v0.2–v0.4 direncanakan |
+| Tanggal | 2026-12-20 |
+| Pemilik | @mamatnurahmat |
+| Repo | https://github.com/mamatnurahmat/doa |
+
+## 1. Ringkasan
+
+`doa` adalah CLI Python yang menjalankan pekerjaan DevOps sebagai **Temporal workflow**.
+Rilis pertama menggantikan fungsi build `bq` (build-q): build image dari git remote di
+Docker Build Cloud lalu push ke Docker Hub. Hasilnya sama dengan bq, tetapi:
+
+- **async**: perintah build langsung kembali dengan workflow id;
+- **durable**: worker mati atau laptop tidur, workflow lanjut saat worker hidup lagi;
+- **bisa diikuti** dari mana saja (`doa follow <id>`, `doa status <id>`, Temporal UI);
+- **satu sumber konfigurasi** inline `~/.doa/.env` yang bisa dimigrasi dari bq.
+
+## 2. Latar belakang & masalah
+
+bq adalah CLI build yang berjalan sinkron di terminal. Masalah yang ditemukan:
+
+| # | Masalah | Dampak |
+|---|---|---|
+| P1 | Build terikat terminal; terminal tertutup/laptop tidur = build hilang | Build harus diulang, status tidak jelas |
+| P2 | Tidak ada id build untuk diikuti orang lain atau agent | Pemantauan manual, tidak ada jejak audit |
+| P3 | Build ganda ke tag yang sama dicegah dengan `ps` (skrip pembungkus) | Push saling membatalkan (`context canceled`) |
+| P4 | Kredensial tersebar: env, `~/.build-q/.env`, cache PocketBase, `gh` CLI | Saat POC, cache berisi token Docker Hub & GitHub kedaluwarsa (401) tanpa terdeteksi |
+| P5 | Retry dilakukan manual (TLS handshake timeout, i/o timeout) | Gangguan jaringan sesaat menggagalkan build |
+
+## 3. Tujuan & non-tujuan
+
+**Tujuan v0.1**
+
+- G1 Paritas hasil dengan `bq <repo> <ref> --remote --cloud [--rebuild]`: tag image, build-arg, secret, builder cloud, `--push`.
+- G2 Build async dengan workflow id deterministik; status, langkah, dan log bisa diikuti.
+- G3 Tidak ada build ganda ke tag image yang sama selama build berjalan.
+- G4 Konfigurasi & kredensial di satu file `~/.doa/.env` (600), override inline, migrasi dari bq.
+- G5 Kredensial tidak pernah masuk history Temporal, argv, heartbeat, maupun log.
+- G6 Retry otomatis hanya untuk gangguan sementara; error build nyata gagal cepat.
+
+**Non-tujuan v0.1**
+
+- Membuat/menghapus tag git, PR GitOps, deploy, atau sync ArgoCD (v0.2+).
+- Mengganti fitur bq lain (TUI, MCP, manifest check, sops, bootstrap).
+- Build lokal tanpa Docker Build Cloud.
+- Menjadi pengganti pipeline CI utama (Jenkins X/Tekton); doa untuk build di luar pipeline.
+
+## 4. Pengguna & skenario
+
+| Pengguna | Skenario |
+|---|---|
+| DevOps engineer | Rebuild image branch (develop/staging/sandbox) tanpa menunggu terminal |
+| DevOps engineer | Build ulang tag rilis setelah gangguan registry, dengan retry otomatis |
+| Agent AI / otomasi | Memulai build dan memantau lewat workflow id tanpa membaca terminal |
+| Tim | Melihat build yang sedang/telah berjalan (`doa list`, Temporal UI) |
+
+## 5. Arsitektur
+
+```
+ doa CLI (laptop/CI) ──gRPC──► Temporal frontend ── namespace devops-tools ── task queue build-release
+        │                                                         │
+        │ follow/status: query `progress` + heartbeat             ▼
+        │                                               doa worker (laptop → pod, v0.3)
+        │                                                 ├─ GitHub API   : sha, cicd.json
+        └── log lokal ~/.doa/logs/<wf>/<run>.log ◄────────┤─ buildx --driver cloud : build + push
+                                                          └─ Docker Hub API : cek & verifikasi tag
+```
+
+- **Temporal**: server ≥ 1.2x dengan dukungan `id_conflict_policy`; namespace `devops-tools`, retensi 7 hari.
+- **Akses**: bila frontend hanya ClusterIP, `doa tunnel` menjalankan `kubectl port-forward` (dengan sambung ulang).
+- **Builder**: Docker Build Cloud (`buildx create --driver cloud <org>/<builder>`), dibuat otomatis per build dalam `DOCKER_CONFIG` sementara.
+
+## 6. Konfigurasi
+
+### 6.1 Lokasi & prioritas
+
+| Item | Nilai |
+|---|---|
+| File | `~/.doa/.env` (override `DOA_HOME`, `DOA_ENV_FILE`, atau `--env-file`) |
+| Izin | folder 700, file 600; setiap tulis membuat cadangan `.env.bak-<waktu>` (600) |
+| Prioritas | `default < file < environment proses < -c KEY=VALUE` |
+| Validasi | key tidak dikenal ditolak; key wajib dicek `doa config show`, `doa doctor`, dan saat worker start |
+
+### 6.2 Daftar key
+
+| Key | Default | Wajib | Rahasia | Keterangan |
+|---|---|---|---|---|
+| TEMPORAL_ADDRESS | localhost:7233 | | | host:port frontend Temporal |
+| TEMPORAL_NAMESPACE | devops-tools | | | namespace |
+| TEMPORAL_TASK_QUEUE | build-release | | | task queue worker |
+| KUBE_CONTEXT | | | | context kubectl untuk `doa tunnel` |
+| TEMPORAL_K8S_NAMESPACE | temporal | | | namespace K8s Temporal |
+| TEMPORAL_K8S_SERVICE | temporal-frontend | | | service frontend |
+| GITHUB_ORG | | ✔ | | org default untuk repo tanpa org |
+| GITHUB_USER | | | | secret build `github_user` |
+| GITHUB_TOKEN | | ✔ | ✔ | API, git context (`GIT_AUTH_TOKEN`), secret build |
+| DOCKERHUB_ORG | | ✔ | | namespace image |
+| DOCKERHUB_USER | | ✔ | | user Docker Hub |
+| DOCKERHUB_TOKEN | | ✔ | ✔ | access token Docker Hub |
+| CLOUD_BUILDER | | ✔ | | `<org>/<builder>` Docker Build Cloud |
+| BUILDX_BIN | (auto) | | | buildx dengan driver cloud; auto: `~/.doa/bin`, buildx bq, PATH |
+| GIT_CONTEXT | https | | | `https` (+secret `GIT_AUTH_TOKEN`) atau `ssh` (butuh `SSH_AUTH_SOCK`) |
+| BUILD_PLATFORM | linux/amd64 | | | platform default |
+| BUILD_MEMORY / BUILD_CPU_PERIOD / BUILD_CPU_QUOTA | 4g / 100000 / 200000 | | | sama dengan default bq |
+| BUILD_NETRC | ~/.netrc | | | secret build `netrc` bila file ada |
+| FE_REPO_MATCH | `*-fe-*,*-web-*` | | | pola repo frontend (branch `development` → `BRANCH=develop`) |
+| DOA_LOG_DIR | ~/.doa/logs | | | folder log build |
+
+Contoh lengkap bernilai dummy: [`.env.example`](../.env.example). Test memastikan file ini memuat
+semua key dan semua key rahasia bernilai dummy.
+
+### 6.3 Migrasi dari bq
+
+`doa config migrate --from-bq [--bq-env PATH] [--no-gh] [--from FILE]… [--set KEY=VALUE]…`
+
+| bq (`~/.build-q/.env`) | doa | Catatan |
+|---|---|---|
+| GITHUB_ORG, GITHUB_USER, GITHUB_TOKEN | sama | bila `GH_CLI=true` atau token kosong: `gh auth token` + `gh api user` |
+| DOCKERHUB_ORG / REGISTRY_URL | DOCKERHUB_ORG | REGISTRY_URL dipakai bila DOCKERHUB_ORG kosong |
+| DOCKERHUB_USER, DOCKERHUB_TOKEN | sama | |
+| CLOUD_BUILDER | sama | bila tidak ada di bq, isi dengan `--set CLOUD_BUILDER=…` |
+| BQ_BUILDX_BIN / `~/.build-q/bin/docker-buildx` | BUILDX_BIN | |
+| DEFAULT_MEMORY, DEFAULT_CPU_PERIOD, DEFAULT_CPU_QUOTA | BUILD_MEMORY, BUILD_CPU_PERIOD, BUILD_CPU_QUOTA | |
+| PB_API_* , GH_CLI, lainnya | (tidak dibawa) | doa tidak memakai cache PocketBase |
+
+Urutan gabung: isi `~/.doa/.env` yang ada < sumber sesuai urutan argumen < `--set`. Setelah
+migrasi, `doa doctor` memvalidasi token GitHub dan Docker Hub secara nyata.
+
+## 7. Spesifikasi CLI
+
+Global: `doa [-c KEY=VALUE]… [--env-file PATH] <perintah>`, `doa --version`.
+
+| Perintah | Fungsi | Exit |
+|---|---|---|
+| `config init [--force]` | tulis template | 0 / 1 bila sudah ada |
+| `config migrate …` | migrasi (6.3) | 0 / 1 tanpa sumber |
+| `config show` | nilai efektif + sumber, rahasia `****** (n karakter)` | 0 |
+| `config set KEY=VALUE…` / `config set KEY` | ubah nilai; tanpa nilai → input tersembunyi | 0 |
+| `config path` | lokasi file | 0 |
+| `doctor` | izin file, key wajib, buildx cloud, docker CLI, GitHub, Docker Hub, namespace Temporal | 0 semua ✔ / 1 |
+| `tunnel` | `kubectl port-forward svc/<service> <port>:7233` dengan sambung ulang | berjalan terus |
+| `worker [--concurrency N]` | worker BuildWorkflow + activity | berjalan terus |
+| `build <repo> <ref> [--rebuild] [--platform P] [--build-arg K=V]… [--follow]` | mulai build async; cetak `workflow_id`, `run_id` | 0 |
+| `follow <id> [--interval S]` | cetak langkah, log buildx (worker lokal) atau ringkasan heartbeat (worker remote), lalu hasil JSON | 0 sukses / 1 gagal |
+| `status <id>` | JSON: status, memo, progress, heartbeat | 0 |
+| `list [--limit N]` | build terakhir | 0 |
+
+## 8. Spesifikasi workflow
+
+### 8.1 BuildWorkflow (v0.1)
+
+Input `BuildRequest{repo, ref, rebuild, platform, build_args, requested_by}`; tidak ada kredensial.
+
+| # | Activity | Timeout | Retry | Keluaran |
+|---|---|---|---|---|
+| 1 | `resolve_source` | 2 m | 3× | `SourceInfo` (sha, cicd.json, `ref_id`, `branch_env`, image) |
+| 2 | `check_image` | 1 m | 3× | `ImageInfo` sebelum build; ada & tanpa rebuild → `skipped-exists` |
+| 3 | `cloud_build` | 60 m, heartbeat 2 m | 2×, `BuildFailed` non-retryable | `BuildOutput` (durasi, path log, argv tanpa rahasia) |
+| 4 | `verify_image` | 1 m | 6× (konsistensi API) | `ImageInfo` sesudah; `last_pushed` ≥ awal build − 2 m |
+| 5 | `current_sha` | 1 m | 3× | `ref_moved=true` bila branch bergeser selama build |
+
+Aturan (paritas bq):
+
+- `ref_id`: ref cocok `^v\d` → ref apa adanya; selain itu 7 karakter pertama sha.
+- `BRANCH`: `v*` → production; develop/staging/sandbox → sama; `development` di repo FE → develop; lainnya → staging.
+- Build-arg: `BRANCH`, `PORT`, `PORT2`, `PROJECT` dari cicd.json, `GITHUB_USER`/`GITHUB_TOKEN` tanpa nilai (diambil buildx dari env).
+- Secret: `GIT_AUTH_TOKEN` (mode https), `netrc` (bila ada), `github_user`, `github_token`.
+- Klasifikasi gagal: pola TLS handshake timeout, i/o timeout, connection reset, 50x, unexpected EOF, context canceled → `TransientBuildError` (retry); selain itu `BuildFailed`.
+
+Identitas & konkurensi: workflow id `build-<repo>-<ref_id>`, `id_conflict_policy=FAIL`
+(CLI menempel ke run yang sedang berjalan), `id_reuse_policy=ALLOW_DUPLICATE` (rebuild berikutnya
+boleh). Query `progress` mengembalikan status, image, sha, error, dan daftar langkah bertimestamp.
+
+### 8.2 ReleaseWorkflow (v0.2, rencana)
+
+1. Baca HEAD branch default dan tag terakhir, hitung tag berikut (`--bump patch|minor|major`); tolak bila HEAD sudah bertag.
+2. **Gerbang persetujuan**: tunggu signal `approve`/`reject` maksimal 24 jam.
+3. Buat tag di commit HEAD lewat GitHub API (tidak pernah push ke branch default).
+4. Child BuildWorkflow untuk tag itu **atau** pantau pipeline CI (lihat keputusan K1).
+5. Opsional: branch `release/<repo>-<tag>`, ubah `image:` manifest GitOps, buka PR. **Tidak pernah merge.**
+
+## 9. Keamanan
+
+- Kredensial hanya di `~/.doa/.env` (600) atau environment worker; dibaca activity saat dibutuhkan.
+- Tidak ada kredensial di input/hasil workflow, memo, query, heartbeat (history Temporal tersimpan apa adanya).
+- Proses buildx menerima token lewat environment; argv hanya berisi nama key. Log dimasking (`***`).
+- `docker login` memakai `DOCKER_CONFIG` sementara yang dihapus setelah build.
+- `config set KEY` tanpa nilai memakai input tersembunyi agar token tidak masuk shell history.
+- Repo publik: `.env*` (kecuali `.env.example` dummy) dan `*.bak-*` di-ignore; test memastikan `.env.example` hanya dummy.
+- Verifikasi POC: 0 token ditemukan di file log dan di 35 event history Temporal.
+
+## 10. Observability
+
+- `doa follow/status/list`, Temporal UI (namespace `devops-tools`), `temporal workflow list -n devops-tools`.
+- Log build per run: `~/.doa/logs/<workflow-id>/<run-id>.log` (berisi header attempt, perintah, output buildx, rc).
+- Heartbeat 5 detik: langkah buildx terakhir, jumlah baris, durasi, 5 baris terakhir.
+
+## 11. Instalasi & operasi
+
+| Mode | Cara | Catatan |
+|---|---|---|
+| Laptop (v0.1) | `uv tool install …` → `doa config migrate` → `doa tunnel` + `doa worker` | Worker berhenti saat laptop tidur; workflow menunggu dan lanjut |
+| In-cluster (v0.3) | Deployment worker + Secret dari `~/.doa/.env` (terenkripsi SOPS di repo infra) | Tanpa tunnel; konek `temporal-frontend.<ns>.svc:7233` |
+
+Namespace Temporal dibuat sekali:
+`temporal operator namespace create -n devops-tools --retention 168h --description "doa"`.
+
+## 12. Kriteria penerimaan v0.1
+
+| # | Kriteria | Hasil POC 2026-12-20 |
+|---|---|---|
+| A1 | Rebuild branch menghasilkan tag image sama dengan bq (`sha7`) | ✔ tag sama, digest baru terverifikasi |
+| A2 | Argumen buildx sama dengan bq (kecuali mode git context) | ✔ dicek test `test_build_argv_parity_with_bq` |
+| A3 | `build` kembali < 5 detik dengan workflow id | ✔ |
+| A4 | Permintaan build kedua saat berjalan tidak membuat build ganda | ✔ menempel ke run yang ada |
+| A5 | `follow` menampilkan langkah + log sampai selesai, `status` mengembalikan JSON | ✔ |
+| A6 | 0 kredensial di log dan history Temporal | ✔ 0 / 0 |
+| A7 | Migrasi dari bq menghasilkan `~/.doa/.env` 600 yang lolos `doa doctor` | ✔ |
+| A8 | Unit test lulus | ✔ `uv run --group dev pytest` |
+
+POC: rebuild service API gateway branch develop, build 25 detik, total 28 detik, digest lama → baru terverifikasi di Docker Hub.
+
+## 13. Risiko & mitigasi
+
+| Risiko | Mitigasi |
+|---|---|
+| Worker di laptop mati | Workflow durable; v0.3 worker di cluster |
+| Branch bergeser saat build (context memakai nama ref, sama dengan bq) | Flag `ref_moved`; opsi v0.2 memakai sha di context |
+| Token kedaluwarsa | `doa doctor` menguji token nyata; satu sumber konfigurasi |
+| Kuota/biaya Docker Build Cloud | `check_image` melewati build bila tag sudah ada (tanpa `--rebuild`) |
+| Rebuild menimpa digest tag yang sedang dipakai | Hanya dengan `--rebuild` eksplisit; digest sebelum/sesudah dicatat |
+| Retensi history 7 hari | Log lokal tetap; perpanjang retensi bila perlu audit lebih lama |
+
+## 14. Keputusan terbuka
+
+- **K1** ReleaseWorkflow: membuat tag memicu pipeline CI via webhook. Pilihan: (a) doa hanya membuat tag lalu memantau pipeline, atau (b) doa membangun image dan pipeline dilewati. Rekomendasi: (a) agar tidak ada build ganda ke tag yang sama.
+- **K2** Lokasi worker permanen (laptop vs pod) dan penyimpanan Secret.
+- **K3** Retensi namespace (7 hari vs 30 hari).
+
+## 15. Roadmap
+
+| Versi | Isi |
+|---|---|
+| v0.1 | BuildWorkflow, konfigurasi inline + migrasi bq, CLI build/follow/status/list/doctor/tunnel/worker |
+| v0.2 | ReleaseWorkflow + gerbang persetujuan, context build ber-sha, PR GitOps (tanpa merge) |
+| v0.3 | Worker in-cluster (Dockerfile + manifest), Secret dari env, search attribute `Repo/Ref/ImageTag` |
+| v0.4 | Integrasi agent (MCP/skill), notifikasi selesai, pemantauan pipeline CI |

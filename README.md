@@ -1,213 +1,84 @@
-# 🤖 DOA — DevOps AI Agents
+# doa — devops anything
 
-> **D**evOps **O**rchestration **A**gents — Koleksi AI Agent berbasis **Google ADK (Agent Development Kit)** + **Gemini** untuk automasi workflow DevOps.
+`doa` adalah CLI untuk **build & release image container lewat Temporal workflow**.
+Versi awal menggantikan perintah build `bq` (build-q) `bq <repo> <ref> --remote --cloud [--rebuild]`:
+hasil image dan argumen buildx sama, tetapi build berjalan **async**, **durable**, dan bisa
+diikuti dari mana saja memakai **workflow id**.
 
----
+- Konfigurasi **inline satu file**: `~/.doa/.env` (chmod 600), override sekali jalan `doa -c KEY=VALUE …`
+- **Migrasi** dari bq: `doa config migrate --from-bq`
+- Kredensial **tidak pernah** masuk input/hasil workflow, history Temporal, argv, maupun log
 
-## 📖 Deskripsi
+Spesifikasi lengkap: [docs/PRD.md](docs/PRD.md).
 
-Project ini berisi dua AI Agent independen yang masing-masing memiliki tanggung jawab spesifik:
+## Instalasi
 
-| Agent | File | Fungsi |
-|-------|------|--------|
-| **Git Manager Agent** | `agent-git.py` | Clone & analisa repository GitHub |
-| **CI/CD Generator Agent** | `agent-cicd.py` | Generate `docker-compose.yml`, `Makefile`, `README-CICD.md` |
-
-Kedua agent menggunakan **Google AI Studio (Gemini)** sebagai LLM backend dan memanfaatkan custom tools (Python functions) yang di-wrap otomatis oleh Google ADK.
-
----
-
-## 🏗️ Arsitektur
-
-```
-┌─────────────────────────────────────────────┐
-│                 DOA Project                 │
-├─────────────────┬───────────────────────────┤
-│  agent-git.py   │   agent-cicd.py           │
-│  (Git Manager)  │   (CI/CD Generator)       │
-├─────────────────┴───────────────────────────┤
-│           Google ADK Framework              │
-├─────────────────────────────────────────────┤
-│         Gemini 2.5 Flash (LLM)              │
-└─────────────────────────────────────────────┘
-```
-
----
-
-## 📦 Sub-Agents
-
-### 1. [Git Manager Agent](./README-AGENT-GIT.md)
-Clone repository dari organisasi GitHub, analisa struktur project, dan buat laporan.
-
-### 2. [CI/CD Generator Agent](./README-AGENT-CICD.md)
-Generate file infrastruktur CI/CD (`docker-compose.yml`, `Makefile`, `README-CICD.md`) berdasarkan Dockerfile dan `cicd/cicd.json`.
-
----
-
-## ⚡ Quick Start (Docker One-Liner)
-
-### Git Manager Agent
-```bash
-docker run --rm -it \
-  -e GOOGLE_API_KEY=your-api-key \
-  -e GIT_ORG=Qoin-Digital-Indonesia \
-  -v $(pwd)/workspace:/app/workspace \
-  newrahmat/doa-git:latest gitops-k8s develop
-```
-
-### CI/CD Generator Agent
-```bash
-docker run --rm -it \
-  -e GOOGLE_API_KEY=your-api-key \
-  -v $(pwd)/your-project:/app/workspace/your-project \
-  newrahmat/doa-cicd:latest your-project
-```
-
-> 📘 Lihat README masing-masing agent untuk detail lengkap.
-
----
-
-## 🛠️ Manual Setup (Python Virtualenv)
-
-### Prerequisites
-
-| Komponen | Minimum | Keterangan |
-|----------|---------|------------|
-| Python | 3.11+ | Direkomendasikan 3.12 |
-| pip | latest | Sudah include di Python |
-| Git | 2.x | Untuk `agent-git.py` |
-| gh (GitHub CLI) | opsional | Fallback ke `git clone` jika tidak ada |
-| Google API Key | - | [Dapatkan di sini](https://aistudio.google.com/apikey) |
-
-### Step 1 — Clone Project
+Butuh Python ≥ 3.11, [uv](https://docs.astral.sh/uv/), Docker CLI, buildx resmi dengan driver
+`cloud` (Docker Build Cloud), dan akses ke server Temporal.
 
 ```bash
-git clone https://github.com/newrahmat/doa.git
-cd doa
+uv tool install git+https://github.com/mamatnurahmat/doa      # CLI `doa` di PATH
+# pengembangan
+git clone https://github.com/mamatnurahmat/doa && cd doa && uv sync && uv tool install -e .
 ```
 
-### Step 2 — Buat Virtual Environment
+## Konfigurasi
 
 ```bash
-# Buat virtualenv
-python3 -m venv venv
-
-# Aktivasi virtualenv
-# macOS / Linux:
-source venv/bin/activate
-
-# Windows (PowerShell):
-# .\venv\Scripts\Activate.ps1
-
-# Windows (CMD):
-# venv\Scripts\activate.bat
+doa config init                         # tulis template ~/.doa/.env (600)
+doa config migrate --from-bq            # atau: petakan ~/.build-q/.env (+ token `gh` bila bq memakai GH_CLI)
+doa config set GITHUB_TOKEN             # tanpa nilai → input tersembunyi (tidak masuk shell history)
+doa config set KUBE_CONTEXT=dev-cluster CLOUD_BUILDER=acme/default-builder
+doa config show                         # nilai efektif + sumber (default|file|env|inline), rahasia disamarkan
+doa doctor                              # cek file, key wajib, buildx cloud, GitHub, Docker Hub, Temporal
 ```
 
-> ⚠️ Pastikan terminal menampilkan `(venv)` di depan prompt sebelum lanjut.
+Prioritas nilai: `default < ~/.doa/.env < environment < -c KEY=VALUE`. Contoh isi (dummy):
+[.env.example](.env.example).
 
-### Step 3 — Install Dependencies
+## Pakai
 
 ```bash
-pip install --upgrade pip
-pip install -r requirements.txt
+doa tunnel                                      # bila frontend Temporal hanya ClusterIP (kubectl port-forward)
+doa worker                                      # worker task queue build-release
+
+doa build api-gateway develop --rebuild         # async → cetak workflow id
+doa follow build-api-gateway-9b838f4            # langkah + log buildx sampai selesai
+doa status build-api-gateway-9b838f4            # JSON: progress + heartbeat
+doa list                                        # build terakhir
+doa -c BUILD_MEMORY=8g build api-gateway v1.2.3 # override inline sekali jalan
 ```
 
-<details>
-<summary>📦 Isi <code>requirements.txt</code></summary>
+Contoh `follow`:
 
 ```
-google-adk>=1.0.0
-python-dotenv>=1.0.0
+[12:03:51] ✔ resolve_source  done     acme-org/api-gateway@develop = 9b838f4 → acme/api-gateway:9b838f4 (BRANCH=develop, cicd/cicd.json)
+[12:03:52] ✔ check_image     done     ada (sha256:58565525da3c…), rebuild dipaksa
+[12:03:52] ▶ cloud_build     running
+    │ #12 [builder 8/8] RUN krakend check -c /tmp/krakend.json
+    │ ...
+[12:04:17] ✔ cloud_build     done     25s, 4734 baris log
+[12:04:20] ✔ verify_image    done     sha256:ed232c696fe4… arch=amd64 pushed=2026-12-20T05:04:14Z
+[12:04:20] status workflow: COMPLETED
 ```
-</details>
 
-### Step 4 — Setup Environment Variables
+## Alur BuildWorkflow
+
+| Langkah | Isi | Retry |
+|---|---|---|
+| `resolve_source` | GitHub API: sha ref, `cicd/cicd.json`, tag image (`v*` → tag, branch → sha7), BRANCH | 3× |
+| `check_image` | Docker Hub API. Tag ada & tanpa `--rebuild` → selesai `skipped-exists` | 3× |
+| `cloud_build` | buildx `--push` di Docker Build Cloud, heartbeat 5 detik, log `~/.doa/logs/<id>/<run>.log` | 2× hanya `TransientBuildError` |
+| `verify_image` | digest, arsitektur, `last_pushed` ≥ awal build | 6× |
+| `current_sha` | peringatan `ref_moved` bila branch bergeser selama build | 3× |
+
+Workflow id `build-<repo>-<tag>`: selama berjalan, permintaan yang sama menempel ke run yang
+ada (tidak ada build ganda ke tag yang sama). Setiap eksekusi punya `run_id` unik.
+
+## Pengembangan
 
 ```bash
-# Copy template
-cp .env.example .env
-
-# Edit dan isi API key
-nano .env   # atau: vim .env / code .env
+uv sync && uv run --group dev pytest -q
 ```
 
-Isi file `.env`:
-```env
-GOOGLE_API_KEY=your-google-ai-studio-api-key
-GIT_ORG=Qoin-Digital-Indonesia
-```
-
-### Step 5 — Jalankan Agent
-
-```bash
-# Git Manager Agent — clone & analisa repo
-python agent-git.py <repo_name> [branch/tag]
-python agent-git.py gitops-k8s develop
-
-# CI/CD Generator Agent — generate docker-compose, Makefile, README
-python agent-cicd.py <project-directory>
-python agent-cicd.py crypner-be-digitoken-module
-```
-
-### Step 6 — Deaktivasi Virtualenv (selesai)
-
-```bash
-deactivate
-```
-
----
-
-## 🐳 Docker Build & Release
-
-Menggunakan Makefile untuk build dan push ke DockerHub (`newrahmat`):
-
-```bash
-# Login ke DockerHub
-make login
-
-# Build semua images
-make build
-
-# Push ke DockerHub
-make release
-
-# Atau build + release sekaligus
-make all
-```
-
-| Command | Deskripsi |
-|---------|-----------|
-| `make build` | Build `newrahmat/doa-git` + `newrahmat/doa-cicd` |
-| `make build-git` | Build image git agent saja |
-| `make build-cicd` | Build image cicd agent saja |
-| `make release` | Push semua ke DockerHub |
-| `make all` | Build + Release (full flow) |
-| `make clean` | Hapus local images |
-| `make help` | Tampilkan semua commands |
-
----
-
-## 📂 Struktur Project
-
-```
-doa/
-├── agent-git.py           # Git Manager AI Agent
-├── agent-cicd.py          # CI/CD Generator AI Agent
-├── Dockerfile.git         # Docker image untuk agent-git
-├── Dockerfile.cicd        # Docker image untuk agent-cicd
-├── docker-compose.yml     # Compose file kedua agents
-├── Makefile               # Build & release automation
-├── requirements.txt       # Python dependencies
-├── .env.example           # Template environment variables
-├── .gitignore             # Git ignore rules
-├── README.md              # README utama (file ini)
-├── README-AGENT-GIT.md    # PRD & docs agent-git
-├── README-AGENT-CICD.md   # PRD & docs agent-cicd
-└── workspace/             # Output folder (git-ignored)
-```
-
----
-
-## 📄 License
-
-MIT
+Jangan commit `.env` apa pun: kredensial hanya di `~/.doa/.env`.

@@ -1,37 +1,14 @@
-# ============================================================
-# DOA - .gitignore
-# ============================================================
-
-# Environment & Secrets
+# kredensial & konfigurasi lokal — JANGAN di-commit (kredensial hidup di ~/.doa/.env)
 .env
-.env.local
-.env.*.local
+.env.*
+!.env.example
+*.bak-*
 
-# Python
+.venv/
 __pycache__/
-*.py[cod]
-*$py.class
-*.egg-info/
+*.pyc
+.pytest_cache/
 dist/
 build/
-*.egg
-.venv/
-venv/
-env/
-
-# Workspace (cloned repos, generated files)
-workspace/
-
-# IDE
-.vscode/
-.idea/
-*.swp
-*.swo
-*~
-.DS_Store
-
-# Docker
-*.log
-
-# Gemini / Antigravity
-.gemini/
+*.egg-info/
+logs/
