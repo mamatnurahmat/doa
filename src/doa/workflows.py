@@ -1,7 +1,12 @@
-"""doa BuildWorkflow — pengganti `bq <repo> <ref> --remote --cloud [--rebuild]`.
+"""doa workflows.
 
+BuildWorkflow — pengganti `bq <repo> <ref> --remote --cloud [--rebuild]`.
 Langkah: resolve_source → check_image → cloud_build (default) atau local_build → verify_image
-→ cek ref bergeser. Progres bisa diikuti kapan saja lewat query `progress` dengan workflow id.
+→ cek ref bergeser → (opsional, --scan) picu DevSecOpsWorkflow sebagai child async.
+
+DevSecOpsWorkflow — setara pipeline devsecops Tekton: resolve_scan → scan_source (Trivy fs + Semgrep)
+→ scan_image (Trivy image) → publish_report (repo laporan, notif, hook) → gerbang fail_on (opsional).
+Progres kedua workflow bisa diikuti lewat query `progress` dengan workflow id.
 """
 from __future__ import annotations
 
@@ -13,7 +18,10 @@ from temporalio.exceptions import ActivityError, ApplicationError
 
 with workflow.unsafe.imports_passed_through():
     from .activities import check_image, cloud_build, current_sha, local_build, resolve_source, verify_image
-    from .models import BuildRequest, BuildResult, BuildSpec, RefCheck, VerifyRequest
+    from .models import (BuildRequest, BuildResult, BuildSpec, PublishRequest, RefCheck, ScanPart, ScanRequest,
+                         ScanResult, VerifyRequest)
+    from .scan import (cleanup_scan, evaluate_gate, publish_report, resolve_scan, scan_image, scan_source,
+                       summarize)
 
 FAST = RetryPolicy(maximum_attempts=3, initial_interval=timedelta(seconds=5))
 BUILD_RETRY = RetryPolicy(maximum_attempts=2, initial_interval=timedelta(seconds=30),
@@ -21,6 +29,7 @@ BUILD_RETRY = RetryPolicy(maximum_attempts=2, initial_interval=timedelta(seconds
 # Memo hasil build ditambahkan setelah versi awal. Run lama tidak punya perintah memo di history-nya,
 # jadi penulisan memo dibungkus patch agar replay (mis. query `progress` ke run lama) tetap cocok.
 MEMO_PATCH = "doa-memo-v1"
+SCAN_CHILD_PATCH = "doa-scan-child-v1"
 
 
 def _memo(**values) -> None:
@@ -28,8 +37,9 @@ def _memo(**values) -> None:
         workflow.upsert_memo(values)
 
 
-@workflow.defn
-class BuildWorkflow:
+class _Progress:
+    """Status langkah untuk query `progress` (dipakai `doa follow` / API)."""
+
     def __init__(self) -> None:
         self._status = "starting"
         self._image = ""
@@ -48,10 +58,36 @@ class BuildWorkflow:
         if note:
             st["note"] = note
 
-    @workflow.query
-    def progress(self) -> dict:
+    def _snapshot(self) -> dict:
         return {"status": self._status, "image": self._image, "sha": self._sha,
                 "error": self._error, "steps": self._steps}
+
+
+@workflow.defn
+class BuildWorkflow(_Progress):
+    @workflow.query
+    def progress(self) -> dict:
+        return self._snapshot()
+
+    async def _start_scan(self, req: BuildRequest, repo: str, ref_id: str) -> str:
+        """--scan: picu DevSecOpsWorkflow sebagai child yang berjalan sendiri (tidak ditunggu, sama dengan
+        trigger-devsecops async di pipeline). Gagal memicu tidak menggagalkan build."""
+        if not req.scan or not workflow.patched(SCAN_CHILD_PATCH):
+            return ""
+        wf_id = f"scan-{repo}-{ref_id}"
+        self._begin("trigger_scan")
+        try:
+            await workflow.start_child_workflow(
+                DevSecOpsWorkflow.run, ScanRequest(repo=req.repo, ref=req.ref, requested_by=req.requested_by),
+                id=wf_id, task_queue=req.scan_queue or "devsecops",
+                parent_close_policy=workflow.ParentClosePolicy.ABANDON,
+                memo={"repo": repo, "ref": req.ref, "kind": "scan", "requested_by": req.requested_by,
+                      "trigger": workflow.info().workflow_id})
+            self._end(note=f"{wf_id} (async) → doa follow {wf_id}")
+            return wf_id
+        except Exception as e:  # noqa: BLE001 — mis. scan dengan id sama sedang berjalan
+            self._end("failed", note=f"scan tidak dipicu: {type(e).__name__}: {e}"[:300])
+            return ""
 
     @workflow.run
     async def run(self, req: BuildRequest) -> BuildResult:
@@ -71,7 +107,9 @@ class BuildWorkflow:
             self._end(note=f"sudah ada {before.digest[:19]}…, build dilewati (pakai --rebuild untuk paksa)")
             self._status = "skipped-exists"
             _memo(outcome="skipped")
-            return BuildResult(status="skipped-exists", image=src.image, sha=src.sha, before=before)
+            scan_id = await self._start_scan(req, src.repo, src.ref_id)
+            return BuildResult(status="skipped-exists", image=src.image, sha=src.sha, before=before,
+                               scan_workflow_id=scan_id)
         self._end(note=f"ada ({before.digest[:19]}…), rebuild dipaksa" if before.exists else "belum ada")
 
         local = req.mode == "local"
@@ -111,6 +149,110 @@ class BuildWorkflow:
             now_sha = await workflow.execute_activity(current_sha, RefCheck(src.full_repo, src.ref),
                                                       start_to_close_timeout=timedelta(minutes=1), retry_policy=FAST)
             moved = now_sha != src.sha
+        scan_id = await self._start_scan(req, src.repo, src.ref_id)
         self._status = "built" + (" (peringatan: ref bergeser selama build)" if moved else "")
         return BuildResult(status="built", image=src.image, sha=src.sha, before=before, after=after,
-                           build=out, ref_moved=moved)
+                           build=out, ref_moved=moved, scan_workflow_id=scan_id)
+
+
+SCAN_FAST = RetryPolicy(maximum_attempts=3, initial_interval=timedelta(seconds=10))
+# trivy image: 6 percobaan berjarak 10 detik (sama dengan loop retry pipeline devsecops)
+IMAGE_RETRY = RetryPolicy(maximum_attempts=6, initial_interval=timedelta(seconds=10), backoff_coefficient=1.0)
+
+
+def _fmt(counts: dict | None, keys: tuple[str, ...]) -> str:
+    if counts is None:
+        return "tidak tersedia"
+    return " / ".join(f"{counts.get(k, 0)} {k}" for k in keys)
+
+
+@workflow.defn
+class DevSecOpsWorkflow(_Progress):
+    @workflow.query
+    def progress(self) -> dict:
+        return self._snapshot()
+
+    @workflow.run
+    async def run(self, req: ScanRequest) -> ScanResult:
+        wf_id = workflow.info().workflow_id
+        self._begin("resolve_source")
+        t = await workflow.execute_activity(resolve_scan, req, start_to_close_timeout=timedelta(minutes=2),
+                                            retry_policy=FAST)
+        src = t.source
+        self._image, self._sha = t.image, src.sha
+        self._end(note=f"{src.full_repo}@{src.ref} = {src.sha[:7]} → {t.image} (env {t.env}, "
+                       f"scanner {','.join(t.scanners)})")
+        if t.skip:
+            self._status = "skipped"
+            _memo(outcome="skipped", detail=t.skip)
+            return ScanResult(status="skipped", image=t.image, sha=src.sha, env=t.env, gate={"skip": t.skip})
+
+        parts: list[ScanPart] = []
+        try:
+            if {"trivy-fs", "semgrep"} & set(t.scanners):
+                self._begin("scan_source")
+                try:
+                    got = await workflow.execute_activity(
+                        scan_source, t, start_to_close_timeout=timedelta(minutes=45),
+                        heartbeat_timeout=timedelta(minutes=2), retry_policy=SCAN_FAST)
+                    parts += got
+                    by = {p.name: p for p in got}
+                    fs, sg = by.get("trivy-fs"), by.get("semgrep")
+                    self._end(note=" · ".join(x for x in (
+                        f"trivy fs: {_fmt(fs.counts if fs and fs.ok else None, ('CRITICAL', 'HIGH'))}, "
+                        f"secret {fs.counts.get('SECRET', 0) if fs and fs.ok else '?'}" if fs else "",
+                        f"semgrep: {_fmt(sg.counts if sg and sg.ok else None, ('ERROR', 'WARNING'))}" if sg else "")
+                        if x))
+                except ActivityError as e:
+                    msg = (e.cause.message if isinstance(e.cause, ApplicationError) else str(e.cause or e))[:300]
+                    parts += [ScanPart(n, False, note=msg) for n in ("trivy-fs", "semgrep") if n in t.scanners]
+                    self._end("failed", note=msg)
+
+            if "trivy-image" in t.scanners:
+                self._begin("scan_image")
+                try:
+                    part = await workflow.execute_activity(
+                        scan_image, t, start_to_close_timeout=timedelta(minutes=20),
+                        heartbeat_timeout=timedelta(minutes=2), retry_policy=IMAGE_RETRY)
+                    parts.append(part)
+                    self._end(note=f"trivy image: {_fmt(part.counts, ('CRITICAL', 'HIGH'))}")
+                except ActivityError as e:     # sama dengan pipeline: lanjut tanpa image scan
+                    msg = (e.cause.message if isinstance(e.cause, ApplicationError) else str(e.cause or e))[:300]
+                    parts.append(ScanPart("trivy-image", False, note=msg))
+                    self._end("failed", note=f"lanjut tanpa image scan: {msg}")
+
+            summary = summarize(parts)
+            self._begin("publish_report")
+            try:
+                report = await workflow.execute_activity(
+                    publish_report, PublishRequest(target=t, parts=parts, workflow_id=wf_id),
+                    start_to_close_timeout=timedelta(minutes=15), heartbeat_timeout=timedelta(minutes=2),
+                    retry_policy=SCAN_FAST)
+                self._end(note=" · ".join(x for x in (
+                    report.report_url or ("laporan tidak di-commit (REPORT_REPO kosong)" if not report.committed
+                                          else "laporan di-commit"),
+                    "notif terkirim" if report.notified else "", f"hook {report.hook}" if report.hook else "",
+                    report.note) if x))
+            except ActivityError as e:
+                msg = (e.cause.message if isinstance(e.cause, ApplicationError) else str(e.cause or e))[:300]
+                report = None
+                self._end("failed", note=msg)
+        finally:
+            await workflow.execute_activity(cleanup_scan, t, start_to_close_timeout=timedelta(minutes=2),
+                                            retry_policy=FAST)
+
+        gate = evaluate_gate(req.fail_on, summary)
+        img, fs = summary.get("image") or {}, summary.get("source") or {}
+        _memo(outcome="gate-failed" if gate and not gate["passed"] else "scanned",
+              critical=img.get("CRITICAL", 0) + fs.get("CRITICAL", 0), high=img.get("HIGH", 0) + fs.get("HIGH", 0),
+              report_url=report.report_url if report else "")
+        self._status = "scanned"
+        result = ScanResult(status="scanned", image=t.image, sha=src.sha, env=t.env, summary=summary, parts=parts,
+                            report=report, gate=gate)
+        if gate and not gate["passed"]:
+            self._status = "gate-failed"
+            raise ApplicationError(f"gerbang fail_on={req.fail_on} gagal: "
+                                   + ", ".join(f"{k}={v}" for k, v in gate["hits"].items())
+                                   + (f" · laporan {report.report_url}" if report and report.report_url else ""),
+                                   type="ScanGateFailed", non_retryable=True)
+        return result

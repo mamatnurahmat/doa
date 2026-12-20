@@ -265,5 +265,6 @@ POC: rebuild service API gateway branch develop, build 25 detik, total 28 detik,
 | v0.2 | ReleaseWorkflow + gerbang persetujuan, context build ber-sha, PR GitOps (tanpa merge) |
 | v0.2 (sebagian) | Dockerfile, `doa api` + CLI mode klien, worker graceful shutdown, panduan [DEPLOY.md](DEPLOY.md) |
 | v0.2.1 | Mode aman build: tanpa build-arg kredensial, pre-flight Dockerfile, pemeriksaan image ([SECURITY.md](SECURITY.md)) |
+| v0.3.0 | DevSecOpsWorkflow (`doa scan`, `build --scan`, `/v1/scans`, worker `--role scan`): [PRD-devsecops.md](PRD-devsecops.md) |
 | v0.3 | Worker in-cluster di produksi tim, search attribute `Repo/Ref/ImageTag` |
 | v0.4 | Integrasi agent (MCP/skill), notifikasi selesai, pemantauan pipeline CI |

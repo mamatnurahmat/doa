@@ -3,7 +3,8 @@
 `doa` adalah CLI untuk **build & release image container lewat Temporal workflow**.
 Versi awal menggantikan perintah build `bq` (build-q) `bq <repo> <ref> --remote --cloud [--rebuild]`:
 hasil image dan argumen buildx sama, tetapi build berjalan **async**, **durable**, dan bisa
-diikuti dari mana saja memakai **workflow id**.
+diikuti dari mana saja memakai **workflow id**. Sejak 0.3.0 doa juga menjalankan **DevSecOps scan**
+(Trivy fs + image, Semgrep → laporan Markdown, notifikasi, hook) sebagai workflow terpisah.
 
 - Konfigurasi **inline satu file**: `~/.doa/.env` (chmod 600), override sekali jalan `doa -c KEY=VALUE …`
 - **Migrasi** dari bq: `doa config migrate --from-bq`
@@ -19,6 +20,8 @@ Dokumentasi:
   [docs/DEPLOY.md](docs/DEPLOY.md).
 - Mode aman build (kredensial hanya BuildKit secret, tidak pernah build-arg) dan migrasi Dockerfile:
   [docs/SECURITY.md](docs/SECURITY.md).
+- DevSecOps scan (`doa scan`, `doa build --scan`, `/v1/scans`) beserta diagram:
+  [docs/PRD-devsecops.md](docs/PRD-devsecops.md).
 
 ### Dua cara memakai doa
 
@@ -65,6 +68,11 @@ doa status build-api-gateway-9b838f4            # JSON: progress + heartbeat
 doa list                                        # build terakhir
 doa quota                                       # perkiraan pemakaian & kuota Docker Build Cloud
 doa -c BUILD_MEMORY=8g build api-gateway v1.2.3 # override inline sekali jalan
+
+doa scan api-gateway develop --follow           # DevSecOps: trivy fs + image, semgrep → laporan
+doa build api-gateway develop --scan            # build lalu scan (child workflow, async)
+doa scans                                       # scan terakhir
+doa worker --role scan                          # worker DevSecOps (butuh trivy, semgrep, git)
 ```
 
 Contoh `follow`:

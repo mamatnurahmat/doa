@@ -27,12 +27,20 @@ docker buildx build --platform linux/amd64 -t <registry>/doa:<versi> --push .
 Default image: `DOA_LOG_STDOUT=true` (log build ikut ke stdout pod), `DOA_LOG_DIR=/var/lib/doa/logs`,
 `BUILDX_BIN` menunjuk buildx bawaan image, dan tidak ada file `.env` di dalam image.
 
+Worker DevSecOps memakai target `scanner` (git, openssh, Trivy 0.58.1, Semgrep 1.175.0; default
+`CMD worker --role scan`):
+
+```bash
+docker buildx build --platform linux/amd64 --target scanner -t <registry>/doa:<versi>-scanner --push .
+```
+
 ## 2. Konfigurasi dari environment
 
 | Komponen | Non-rahasia (ConfigMap) | Rahasia (Secret) |
 |---|---|---|
 | worker | TEMPORAL_ADDRESS, TEMPORAL_NAMESPACE, TEMPORAL_TASK_QUEUE, GITHUB_ORG, DOCKERHUB_ORG, BUILD_MODE=cloud | GITHUB_USER, GITHUB_TOKEN, DOCKERHUB_USER, DOCKERHUB_TOKEN, CLOUD_BUILDER |
-| api | sama + API_LISTEN, API_ALLOWED_MODES=cloud | GITHUB_USER, GITHUB_TOKEN, API_TOKENS |
+| api | sama + API_LISTEN, API_ALLOWED_MODES=cloud, TEMPORAL_SCAN_QUEUE | GITHUB_USER, GITHUB_TOKEN, API_TOKENS |
+| worker scan | TEMPORAL_*, TEMPORAL_SCAN_QUEUE, GITHUB_ORG, DOCKERHUB_ORG, REPORT_REPO, REPORT_*, NOTIF_URL, SCAN_HOOK, GIT_CONTEXT | GITHUB_USER, GITHUB_TOKEN (atau key SSH via GIT_SSH_KEY_FILE), DOCKERHUB_USER, DOCKERHUB_TOKEN |
 
 - `API_TOKENS` = `nama:token[,nama2:token2]`, token minimal 16 karakter. Nama dicatat sebagai
   `requested_by` di memo workflow (audit). Buat token: `python3 -c "import secrets;print(secrets.token_urlsafe(32))"`.
@@ -46,6 +54,9 @@ Default image: `DOA_LOG_STDOUT=true` (log build ikut ke stdout pod), `DOA_LOG_DI
   `terminationGracePeriodSeconds: 660`, rolling update `maxSurge: 1, maxUnavailable: 0`.
   Saat SIGTERM worker berhenti mengambil tugas baru dan menunggu build berjalan hingga `--grace` detik.
 - **doa-api**: `args: ["api"]`, port 8080, probe `GET /healthz`, Service ClusterIP `doa-api:80`.
+- **doa-scanner** (opsional): image target `scanner`, `args: ["worker", "--role", "scan", "--concurrency", "2"]`,
+  memori ±1–3 GiB (Semgrep), emptyDir untuk `/var/lib/doa` (folder kerja + cache DB Trivy). Detail:
+  [PRD-devsecops.md](PRD-devsecops.md).
 - Keduanya: `runAsNonRoot` (uid 10001), `readOnlyRootFilesystem`, emptyDir untuk `/tmp`,
   `/home/doa`, dan `/var/lib/doa` (worker), `enableServiceLinks: false`.
 
@@ -60,12 +71,16 @@ Uji tanpa menyimpan apa pun: `kubectl apply --dry-run=server -k <folder>`.
 | `GET /v1/builds?limit=N` | Bearer | build terakhir (maks 50) |
 | `GET /v1/builds/<workflow_id>` | Bearer | status, progress, tail log (heartbeat), hasil/error |
 | `GET /v1/quota?days=N` | Bearer | ringkasan pemakaian Docker Build Cloud (maks 30 hari) |
+| `POST /v1/scans` | Bearer | body `{repo, ref, scanners?, fail_on?, force?, requested_by?}` → 202 |
+| `GET /v1/scans?limit=N` | Bearer | scan terakhir (maks 50) |
+| `GET /v1/scans/<workflow_id>` | Bearer | status, progress, tail log, ringkasan temuan / error |
 
 Kode status: 400 input tidak valid (repo/ref/build-arg/mode), 401 token salah, 404 workflow atau
 repo/ref tidak ada, 413 body > 16 KiB. Repo dibatasi ke `GITHUB_ORG`.
 
 Di gateway, petakan `/doa/*` ke Service `doa-api` dengan header `Authorization` diteruskan, tanpa
-cache, dan batasi laju `POST /doa/v1/builds` per token (setiap POST bisa memakai menit Build Cloud).
+cache, dan batasi laju `POST /doa/v1/builds` dan `POST /doa/v1/scans` per token (build memakai menit
+Build Cloud; scan memakai CPU/memori worker scan).
 
 ## 5. CLI mode klien
 

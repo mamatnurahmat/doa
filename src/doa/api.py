@@ -6,6 +6,9 @@ Endpoint (JSON):
   GET  /v1/builds?limit=N       build terakhir (maks 50)
   GET  /v1/builds/<workflow_id> status, progress, tail log (heartbeat), hasil/error
   GET  /v1/quota?days=N         ringkasan pemakaian Docker Build Cloud (maks 30 hari)
+  POST /v1/scans                {repo, ref, scanners?, fail_on?, force?, requested_by?} → 202 (DevSecOps)
+  GET  /v1/scans?limit=N        scan terakhir (maks 50)
+  GET  /v1/scans/<workflow_id>  status, progress, tail log, ringkasan temuan / error
 
 Auth: header `Authorization: Bearer <token>`; token diterima dari API_TOKENS (`nama:token,…`),
 nama dicatat sebagai `requested_by`. Hanya stdlib: ThreadingHTTPServer + satu event loop
@@ -27,8 +30,8 @@ from urllib.parse import parse_qs, urlsplit
 
 from . import __version__
 from .config import ConfigError
-from .models import BuildRequest
-from .service import WORKFLOW_ID_RE, RequestError, validate
+from .models import SCANNERS, BuildRequest, ScanRequest
+from .service import SCAN_ID_RE, WORKFLOW_ID_RE, RequestError, validate, validate_scan
 
 MAX_BODY = 16 * 1024
 MIN_TOKEN_LEN = 16
@@ -73,6 +76,8 @@ class Ops:
     status: Callable[[str], Any]
     list: Callable[[int], Any]
     quota: Callable[[int], Any]
+    start_scan: Callable[[Any], Any] | None = None
+    list_scans: Callable[[int], Any] | None = None
 
 
 def _rpc_not_found(e: Exception) -> bool:
@@ -107,6 +112,15 @@ class App:
                 return 200, self.run(self.ops.status(m.group(1)))
             if path == "/v1/quota" and method == "GET":
                 return 200, self.run(self.ops.quota(_int(query, "days", 7, 1, 30)))
+            if path == "/v1/scans" and method == "POST" and self.ops.start_scan:
+                return 202, self.run(self.ops.start_scan(self._scan_request(body, who)))
+            if path == "/v1/scans" and method == "GET" and self.ops.list_scans:
+                return 200, self.run(self.ops.list_scans(_int(query, "limit", 10, 1, 50)))
+            m = re.fullmatch(r"/v1/scans/([^/]+)", path)
+            if m and method == "GET":
+                if not SCAN_ID_RE.match(m.group(1)):
+                    return 400, {"error": "workflow id scan tidak valid (scan-…)"}
+                return 200, self.run(self.ops.status(m.group(1)))
             return 404, {"error": f"tidak ada endpoint {method} {path}"}
         except RequestError as e:
             return 400, {"error": str(e)}
@@ -120,21 +134,42 @@ class App:
             traceback.print_exc(file=sys.stderr)
             return 500, {"error": f"{type(e).__name__}: {str(e)[:200]}"}
 
-    def _request(self, body: bytes, who: str) -> BuildRequest:
+    @staticmethod
+    def _body(body: bytes) -> dict:
         try:
             d = json.loads(body or b"{}")
         except json.JSONDecodeError as e:
             raise RequestError(f"body bukan JSON: {e}") from None
         if not isinstance(d, dict):
             raise RequestError("body harus objek JSON")
+        return d
+
+    @staticmethod
+    def _who(d: dict, who: str) -> str:
+        client_user = str(d.get("requested_by") or "")[:64]
+        return who if not client_user or not NAME_RE.match(client_user) else f"{who}/{client_user}"
+
+    def _scan_request(self, body: bytes, who: str) -> ScanRequest:
+        d = self._body(body)
+        scanners = d.get("scanners") or list(SCANNERS)
+        if not isinstance(scanners, list):
+            raise RequestError("scanners harus list")
+        req = ScanRequest(repo=str(d.get("repo") or ""), ref=str(d.get("ref") or ""),
+                          scanners=[str(x) for x in scanners], fail_on=str(d.get("fail_on") or "").upper(),
+                          force=bool(d.get("force")), requested_by=self._who(d, who))
+        validate_scan(req, org=self.org)
+        return req
+
+    def _request(self, body: bytes, who: str) -> BuildRequest:
+        d = self._body(body)
         args = d.get("build_args") or []
         if not isinstance(args, list):
             raise RequestError("build_args harus list KEY=VALUE")
-        client_user = str(d.get("requested_by") or "")[:64]
-        by = who if not client_user or not NAME_RE.match(client_user) else f"{who}/{client_user}"
+        by = self._who(d, who)
         req = BuildRequest(repo=str(d.get("repo") or ""), ref=str(d.get("ref") or ""), rebuild=bool(d.get("rebuild")),
                            platform=str(d.get("platform") or self.default_platform), build_args=args,
-                           requested_by=by, mode=str(d.get("mode") or self.allowed_modes[0]).lower())
+                           requested_by=by, mode=str(d.get("mode") or self.allowed_modes[0]).lower(),
+                           scan=bool(d.get("scan")))
         validate(req, allowed_modes=self.allowed_modes, org=self.org)
         return req
 
@@ -202,11 +237,13 @@ def serve(listen: str) -> None:
 
     client = run(service.connect_temporal(), 30)
     ops = Ops(start=lambda r: service.start_build(client, r), status=lambda w: service.build_status(client, w),
-              list=lambda n: service.list_builds(client, n), quota=lambda d: service.quota_report(client, d))
+              list=lambda n: service.list_builds(client, n), quota=lambda d: service.quota_report(client, d),
+              start_scan=lambda r: service.start_scan(client, r), list_scans=lambda n: service.list_scans(client, n))
     app = App(ops, run, tokens, s.api_allowed_modes, s.github_org, s.platform)
     host, port = listen.rsplit(":", 1)
     httpd = ThreadingHTTPServer((host, int(port)), make_handler(app))
     httpd.daemon_threads = True
     print(f"🌐 doa api · listen {listen} · temporal {s.temporal_address} ns={s.temporal_namespace} "
-          f"queue={s.task_queue} · token {len(tokens)} · mode {','.join(s.api_allowed_modes)}", flush=True)
+          f"queue={s.task_queue} scan={s.scan_queue} · token {len(tokens)} · mode {','.join(s.api_allowed_modes)}",
+          flush=True)
     httpd.serve_forever()

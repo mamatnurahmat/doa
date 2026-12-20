@@ -54,7 +54,14 @@ class ApiClient:
         return self.call("POST", "/v1/builds", payload)
 
     def status(self, workflow_id: str) -> dict:
-        return self.call("GET", f"/v1/builds/{urllib.parse.quote(workflow_id, safe='')}")
+        kind = "scans" if workflow_id.startswith("scan-") else "builds"
+        return self.call("GET", f"/v1/{kind}/{urllib.parse.quote(workflow_id, safe='')}")
+
+    def start_scan(self, payload: dict) -> dict:
+        return self.call("POST", "/v1/scans", payload)
+
+    def list_scans(self, limit: int = 10) -> list[dict]:
+        return self.call("GET", "/v1/scans", query={"limit": limit})
 
     def list(self, limit: int = 10) -> list[dict]:
         return self.call("GET", "/v1/builds", query={"limit": limit})

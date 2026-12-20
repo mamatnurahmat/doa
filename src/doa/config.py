@@ -39,6 +39,7 @@ SECTIONS = {
     "build": "Build (Docker Build Cloud)",
     "runtime": "Runtime",
     "api": "API HTTP (mode klien & server `doa api`)",
+    "devsecops": "DevSecOps scan (Trivy + Semgrep)",
 }
 
 KEYS: list[Key] = [
@@ -75,6 +76,20 @@ KEYS: list[Key] = [
     Key("API_TOKENS", "", "api", "server: token yang diterima, format nama:token[,nama2:token2] (min 16 karakter)",
         secret=True),
     Key("API_ALLOWED_MODES", "cloud", "api", "server: mode build yang boleh diminta lewat API (cloud,local)"),
+    Key("TEMPORAL_SCAN_QUEUE", "devsecops", "devsecops", "task queue worker scan (`doa worker --role scan`)"),
+    Key("TRIVY_BIN", "trivy", "devsecops", "binary Trivy"),
+    Key("TRIVY_FS_SCANNERS", "vuln,secret,misconfig", "devsecops", "trivy fs --scanners"),
+    Key("SEMGREP_BIN", "semgrep", "devsecops", "binary Semgrep"),
+    Key("SEMGREP_CONFIG", "p/default", "devsecops", "semgrep scan --config"),
+    Key("SCAN_WORK_DIR", "", "devsecops", "folder kerja scan (kosong = ~/.doa/scans)"),
+    Key("GIT_SSH_KEY_FILE", "", "devsecops", "GIT_CONTEXT=ssh: file private key (disalin ke file 600 sementara)"),
+    Key("GIT_SSH_KNOWN_HOSTS", "", "devsecops", "GIT_CONTEXT=ssh: file known_hosts (StrictHostKeyChecking=yes)"),
+    Key("REPORT_REPO", "", "devsecops", "repo laporan org/nama (kosong = laporan tidak di-commit)"),
+    Key("REPORT_BRANCH", "main", "devsecops", "branch repo laporan"),
+    Key("REPORT_GIT_NAME", "doa-devsecops", "devsecops", "nama author commit laporan"),
+    Key("REPORT_GIT_EMAIL", "doa-devsecops@users.noreply.github.com", "devsecops", "email author commit laporan"),
+    Key("NOTIF_URL", "", "devsecops", "URL POST notifikasi JSON {title,message,repo,priority} (kosong = tanpa notif)"),
+    Key("SCAN_HOOK", "", "devsecops", "perintah setelah laporan (env DOA_SCAN_*; non-fatal), mis. sinkron CVE"),
 ]
 CLIENT_REQUIRED = ("DOA_API_URL", "DOA_API_TOKEN")
 KEY_NAMES = [k.name for k in KEYS]
@@ -177,6 +192,20 @@ class Settings:
     api_url: str = ""
     api_listen: str = "0.0.0.0:8080"
     api_allowed_modes: tuple[str, ...] = ("cloud",)
+    scan_queue: str = "devsecops"
+    trivy_bin: str = "trivy"
+    trivy_fs_scanners: str = "vuln,secret,misconfig"
+    semgrep_bin: str = "semgrep"
+    semgrep_config: str = "p/default"
+    scan_dir: Path = Path("/tmp/doa-scans")
+    git_ssh_key_file: str = ""
+    git_ssh_known_hosts: str = ""
+    report_repo: str = ""
+    report_branch: str = "main"
+    report_git_name: str = "doa-devsecops"
+    report_git_email: str = "doa-devsecops@users.noreply.github.com"
+    notif_url: str = ""
+    scan_hook: str = ""
 
 
 # Lokasi plugin buildx bawaan Docker Desktop / Docker Engine per OS (dicari setelah PATH).
@@ -231,6 +260,20 @@ def settings() -> Settings:
         api_listen=v["API_LISTEN"] or "0.0.0.0:8080",
         api_allowed_modes=tuple(m.strip().lower() for m in v["API_ALLOWED_MODES"].split(",") if m.strip())
         or ("cloud",),
+        scan_queue=v["TEMPORAL_SCAN_QUEUE"] or "devsecops",
+        trivy_bin=v["TRIVY_BIN"] or "trivy",
+        trivy_fs_scanners=v["TRIVY_FS_SCANNERS"] or "vuln,secret,misconfig",
+        semgrep_bin=v["SEMGREP_BIN"] or "semgrep",
+        semgrep_config=v["SEMGREP_CONFIG"] or "p/default",
+        scan_dir=Path(v["SCAN_WORK_DIR"]).expanduser() if v["SCAN_WORK_DIR"] else home() / "scans",
+        git_ssh_key_file=v["GIT_SSH_KEY_FILE"],
+        git_ssh_known_hosts=v["GIT_SSH_KNOWN_HOSTS"],
+        report_repo=v["REPORT_REPO"].strip(),
+        report_branch=v["REPORT_BRANCH"] or "main",
+        report_git_name=v["REPORT_GIT_NAME"] or "doa-devsecops",
+        report_git_email=v["REPORT_GIT_EMAIL"] or "doa-devsecops@users.noreply.github.com",
+        notif_url=v["NOTIF_URL"].strip(),
+        scan_hook=v["SCAN_HOOK"].strip(),
     )
 
 
@@ -325,9 +368,11 @@ def migrate(sources: list[dict[str, str]], extra: dict[str, str] | None = None) 
     return write_env(merged)
 
 
-def missing_required(vals: dict[str, str] | None = None, *, client: bool = False) -> list[str]:
-    """Key wajib yang kosong. client=True: mode klien hanya butuh DOA_API_URL + DOA_API_TOKEN."""
+def missing_required(vals: dict[str, str] | None = None, *, client: bool = False, role: str = "build") -> list[str]:
+    """Key wajib yang kosong. client=True: mode klien hanya butuh DOA_API_URL + DOA_API_TOKEN.
+    role="scan": worker scan tidak memakai Docker Build Cloud, jadi CLOUD_BUILDER tidak wajib."""
     v = vals if vals is not None else values()
     if client:
         return [k for k in CLIENT_REQUIRED if not v.get(k)]
-    return [k.name for k in KEYS if k.required and not v.get(k.name)]
+    skip = {"CLOUD_BUILDER"} if role == "scan" else set()
+    return [k.name for k in KEYS if k.required and k.name not in skip and not v.get(k.name)]

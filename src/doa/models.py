@@ -13,6 +13,8 @@ class BuildRequest:
     build_args: list[str] = field(default_factory=list)
     requested_by: str = ""
     mode: str = "cloud"             # cloud (Docker Build Cloud, default) | local (build di mesin worker)
+    scan: bool = False              # setelah build: jalankan DevSecOpsWorkflow (child, async)
+    scan_queue: str = ""            # task queue worker scan (diisi service dari TEMPORAL_SCAN_QUEUE)
 
 
 @dataclass
@@ -76,3 +78,66 @@ class BuildResult:
     after: ImageInfo | None = None
     build: BuildOutput | None = None
     ref_moved: bool = False         # ref bergeser selama build (konteks build memakai ref, sama dengan bq)
+    scan_workflow_id: str = ""      # DevSecOpsWorkflow yang dipicu (--scan); kosong bila tidak diminta
+
+
+# ───────────────────────── DevSecOps ─────────────────────────
+SCANNERS = ("trivy-fs", "trivy-image", "semgrep")
+
+
+@dataclass
+class ScanRequest:
+    repo: str
+    ref: str
+    scanners: list[str] = field(default_factory=lambda: list(SCANNERS))
+    fail_on: str = ""               # "" (report-only, default) | CRITICAL | HIGH
+    force: bool = False             # scan juga master/main (default dilewati, sama dengan pipeline)
+    requested_by: str = ""
+
+
+@dataclass
+class ScanTarget:
+    source: SourceInfo
+    env: str                        # develop | staging | sandbox | production (aturan pipeline devsecops)
+    tag: str
+    image: str
+    report_path: str                # <repo>/<env> di repo laporan
+    skip: str = ""                  # alasan dilewati ("" = scan)
+    scanners: list[str] = field(default_factory=lambda: list(SCANNERS))
+    workdir: str = ""               # folder hasil JSON di worker scan
+
+
+@dataclass
+class ScanPart:
+    name: str                       # trivy-fs | trivy-image | semgrep
+    ok: bool
+    counts: dict[str, int] = field(default_factory=dict)
+    note: str = ""
+
+
+@dataclass
+class ScanReport:
+    report_url: str = ""
+    committed: bool = False
+    notified: bool = False
+    hook: str = ""                  # ok | gagal: … | "" (tidak ada hook)
+    note: str = ""
+
+
+@dataclass
+class ScanResult:
+    status: str                     # scanned | skipped
+    image: str
+    sha: str
+    env: str = ""
+    summary: dict = field(default_factory=dict)
+    parts: list[ScanPart] = field(default_factory=list)
+    report: ScanReport | None = None
+    gate: dict = field(default_factory=dict)
+
+
+@dataclass
+class PublishRequest:
+    target: ScanTarget
+    parts: list[ScanPart]
+    workflow_id: str
