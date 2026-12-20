@@ -67,7 +67,7 @@ def test_cli_local_and_cloud_flags_are_exclusive():
 
 
 # ───────────────────────── docker host ─────────────────────────
-def _fake_bin(tmp_path, build_exit=0, build_msg="#2 DONE 0.1s"):
+def _fake_bin(tmp_path, build_exit=0, build_msg="#2 DONE 0.1s", inspect_out="{}"):
     bindir = tmp_path / "bin"
     bindir.mkdir()
     record = tmp_path / "buildx.calls"
@@ -82,6 +82,7 @@ def _fake_bin(tmp_path, build_exit=0, build_msg="#2 DONE 0.1s"):
         "  inspect) exit 1 ;;\n"
         "  create) exit 0 ;;\n"
         f"  build) echo '#1 [internal] load build definition'; echo '{build_msg}'; exit {build_exit} ;;\n"
+        f"  imagetools) echo '{inspect_out}'; exit 0 ;;\n"
         "esac\nexit 0\n")
     for f in bindir.iterdir():
         f.chmod(f.stat().st_mode | stat.S_IEXEC)
@@ -111,7 +112,9 @@ def _run_local(tmp_path, monkeypatch, **fake):
 def test_local_build_creates_builder_and_builds_with_docker_host(tmp_path, monkeypatch):
     out, record = _run_local(tmp_path, monkeypatch)
     calls = record.read_text().splitlines()
-    assert [c.split("|", 1)[1].split()[0] for c in calls] == ["inspect", "create", "build"]
+    assert [c.split("|", 1)[1].split()[0] for c in calls] == ["inspect", "create", "build", "imagetools", "imagetools"]
+    assert "--provenance=mode=min" in calls[2] and "--build-arg GITHUB" not in calls[2]
+    assert out.security["scan"] == "ok" and out.security["secret_values_found"] == []
     assert all(c.startswith("unix:///tmp/fake-docker.sock|") for c in calls)
     assert "--driver docker-container" in calls[1] and "--builder doa-local" in calls[2]
     assert out.image == "acme/api-gateway:9b838f4" and "--builder doa-local" in out.argv
@@ -133,3 +136,29 @@ def test_quota_summary_counts_local_builds_separately():
     u = quota.summarize(recs, since=now - timedelta(days=7), until=now)
     assert (u.built, u.minutes, u.local_builds, u.local_minutes, u.untracked) == (1, 1.0, 1, 3.5, 0)
     assert "build lokal      : 1 (3.5 menit" in "\n".join(quota.render(u, org="acme/x", plan_minutes=None))
+
+
+LEGACY_DOCKERFILE = "FROM golang\nARG GITHUB_TOKEN\nRUN echo ${GITHUB_TOKEN} > ~/.netrc\nFROM alpine\n"
+
+
+def test_unsafe_dockerfile_is_rejected_before_any_build(tmp_path, monkeypatch, dockerfiles):
+    dockerfiles["Dockerfile"] = LEGACY_DOCKERFILE
+    with pytest.raises(ApplicationError) as ei:
+        _run_local(tmp_path, monkeypatch)
+    assert ei.value.type == "UnsafeDockerfile" and ei.value.non_retryable
+    assert "BuildKit secret" in ei.value.message
+    record = tmp_path / "buildx.calls"
+    assert not record.exists() or "build" not in record.read_text()     # menit build tidak terpakai
+
+
+def test_secret_mount_dockerfile_builds(tmp_path, monkeypatch, dockerfiles):
+    dockerfiles["Dockerfile"] = "FROM golang\nRUN --mount=type=secret,id=github_token go mod download\n"
+    out, _ = _run_local(tmp_path, monkeypatch)
+    assert out.security["dockerfile"] == {"credential_args": [], "used": [], "secret_mount": True}
+
+
+def test_token_found_in_pushed_image_fails_as_secret_leak(tmp_path, monkeypatch):
+    leak = '{"history":[{"created_by":"RUN |1 GITHUB_TOKEN=ghp_test_token_value_000000 /bin/sh -c make"}]}'
+    with pytest.raises(ApplicationError) as ei:
+        _run_local(tmp_path, monkeypatch, inspect_out=leak)
+    assert ei.value.type == "SecretLeak" and "ghp_test_token_value" not in ei.value.message

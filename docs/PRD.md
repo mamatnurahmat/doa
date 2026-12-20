@@ -179,7 +179,7 @@ Aturan (paritas bq):
 
 - `ref_id`: ref cocok `^v\d` → ref apa adanya; selain itu 7 karakter pertama sha.
 - `BRANCH`: `v*` → production; develop/staging/sandbox → sama; `development` di repo FE → develop; lainnya → staging.
-- Build-arg: `BRANCH`, `PORT`, `PORT2`, `PROJECT` dari cicd.json, `GITHUB_USER`/`GITHUB_TOKEN` tanpa nilai (diambil buildx dari env).
+- Build-arg: `BRANCH`, `PORT`, `PORT2`, `PROJECT` dari cicd.json. Tidak ada build-arg kredensial (mode aman, [SECURITY.md](SECURITY.md)); `--provenance=mode=min`.
 - Secret: `GIT_AUTH_TOKEN` (mode https), `netrc` (bila ada), `github_user`, `github_token`.
 - Klasifikasi gagal: pola TLS handshake timeout, i/o timeout, connection reset, 50x, unexpected EOF, context canceled → `TransientBuildError` (retry); pesan kuota (hanya mode cloud) → `QuotaExceeded`; selain itu `BuildFailed`.
 - Mode lokal: builder buildx `docker-container` di mesin worker (batas resource lewat `--driver-opt`), `DOCKER_HOST` dari context Docker aktif, push ke Docker Hub dengan login yang sama. Rincian: [PRD-build §6.6](PRD-build.md#66-mode-lokal-local_build).
@@ -201,6 +201,8 @@ boleh). Query `progress` mengembalikan status, image, sha, error, dan daftar lan
 - Kredensial hanya di `~/.doa/.env` (600) atau environment worker; dibaca activity saat dibutuhkan.
 - Tidak ada kredensial di input/hasil workflow, memo, query, heartbeat (history Temporal tersimpan apa adanya).
 - Proses buildx menerima token lewat environment; argv hanya berisi nama key. Log dimasking (`***`).
+- Mode aman (v0.2.1): kredensial hanya BuildKit secret, tidak pernah build-arg; provenance `mode=min`; pre-flight
+  Dockerfile menolak ARG kredensial tanpa secret mount; image diperiksa setelah push. Rincian: [SECURITY.md](SECURITY.md).
 - `docker login` memakai `DOCKER_CONFIG` sementara yang dihapus setelah build.
 - `config set KEY` tanpa nilai memakai input tersembunyi agar token tidak masuk shell history.
 - Repo publik: `.env*` (kecuali `.env.example` dummy) dan `*.bak-*` di-ignore; test memastikan `.env.example` hanya dummy.
@@ -227,7 +229,7 @@ Namespace Temporal dibuat sekali:
 | # | Kriteria | Hasil POC 2026-12-20 |
 |---|---|---|
 | A1 | Rebuild branch menghasilkan tag image sama dengan bq (`sha7`) | ✔ tag sama, digest baru terverifikasi |
-| A2 | Argumen buildx sama dengan bq (kecuali mode git context) | ✔ dicek test `test_build_argv_parity_with_bq` |
+| A2 | Argumen buildx sama dengan bq (kecuali mode git context), tanpa build-arg kredensial sejak v0.2.1 | ✔ dicek test `test_build_argv_safe_mode` |
 | A3 | `build` kembali < 5 detik dengan workflow id | ✔ |
 | A4 | Permintaan build kedua saat berjalan tidak membuat build ganda | ✔ menempel ke run yang ada |
 | A5 | `follow` menampilkan langkah + log sampai selesai, `status` mengembalikan JSON | ✔ |
@@ -262,5 +264,6 @@ POC: rebuild service API gateway branch develop, build 25 detik, total 28 detik,
 | v0.1 | BuildWorkflow (Docker Build Cloud default, mode lokal `--local`), deteksi kuota + `doa quota`, konfigurasi inline + migrasi bq, CLI build/follow/status/list/quota/doctor/tunnel/worker |
 | v0.2 | ReleaseWorkflow + gerbang persetujuan, context build ber-sha, PR GitOps (tanpa merge) |
 | v0.2 (sebagian) | Dockerfile, `doa api` + CLI mode klien, worker graceful shutdown, panduan [DEPLOY.md](DEPLOY.md) |
+| v0.2.1 | Mode aman build: tanpa build-arg kredensial, pre-flight Dockerfile, pemeriksaan image ([SECURITY.md](SECURITY.md)) |
 | v0.3 | Worker in-cluster di produksi tim, search attribute `Repo/Ref/ImageTag` |
 | v0.4 | Integrasi agent (MCP/skill), notifikasi selesai, pemantauan pipeline CI |

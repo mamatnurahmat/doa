@@ -87,6 +87,12 @@ def test_validate_rejects_multiline_build_arg():
     validate(BuildRequest(repo="acme-org/svc", ref="feature/x-1", build_args=["A=1"]), org="acme-org")
 
 
+def test_validate_rejects_credential_build_arg():
+    for arg in ("GITHUB_TOKEN=ghp_dummy", "NPM_TOKEN=x", "DB_PASSWORD=x"):
+        with pytest.raises(RequestError, match="kredensial"):
+            validate(BuildRequest(repo="svc", ref="develop", build_args=[arg]))
+
+
 # ───────────────────────── App.handle ─────────────────────────
 def test_handle_auth_and_routes():
     ops = FakeOps()

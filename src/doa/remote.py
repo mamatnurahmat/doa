@@ -103,6 +103,18 @@ def read_cicd(full: str, ref: str) -> tuple[dict, str]:
     return {}, ""
 
 
+def read_text(full: str, ref: str, path: str) -> str | None:
+    """Isi file teks di repo pada ref tertentu; None bila tidak ada."""
+    q = urllib.parse.quote(ref, safe="")
+    try:
+        return _gh(f"/repos/{full}/contents/{urllib.parse.quote(path)}?ref={q}",
+                   "application/vnd.github.raw+json").decode(errors="replace")
+    except HttpError as e:
+        if e.status == 404:
+            return None
+        raise
+
+
 # ───────────────────────── Docker Hub ─────────────────────────
 def hub_jwt() -> str:
     d = json.loads(_req(f"{HUB}/v2/users/login", method="POST", data={

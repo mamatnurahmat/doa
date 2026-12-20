@@ -17,6 +17,8 @@ Dokumentasi:
 - Rincian proses `doa build` beserta diagram workflow: [docs/PRD-build.md](docs/PRD-build.md).
 - Worker & API di Kubernetes, plus CLI mode klien (cukup `DOA_API_URL` + `DOA_API_TOKEN`):
   [docs/DEPLOY.md](docs/DEPLOY.md).
+- Mode aman build (kredensial hanya BuildKit secret, tidak pernah build-arg) dan migrasi Dockerfile:
+  [docs/SECURITY.md](docs/SECURITY.md).
 
 ### Dua cara memakai doa
 

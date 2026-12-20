@@ -11,6 +11,7 @@ from datetime import datetime, timedelta, timezone
 
 from .config import settings, values
 from .models import BuildRequest
+from .safety import credential_build_args
 
 REPO_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}(/[A-Za-z0-9][A-Za-z0-9._-]{0,99})?$")
 REF_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$")
@@ -36,6 +37,12 @@ def validate(req: BuildRequest, *, allowed_modes: tuple[str, ...] = MODES, org: 
     for a in req.build_args:
         if not isinstance(a, str) or not BUILD_ARG_RE.match(a):
             raise RequestError(f"build-arg harus KEY=VALUE satu baris: {str(a)[:60]!r}")
+    bad = credential_build_args(req.build_args)
+    if bad:
+        raise RequestError(
+            f"build-arg {', '.join(bad)} terlihat seperti kredensial: ditolak (mode aman). Nilai build-arg "
+            "tersimpan di registry (history/provenance). Kredensial GitHub sudah tersedia sebagai BuildKit "
+            "secret github_user/github_token: pakai RUN --mount=type=secret,id=github_token di Dockerfile")
     if req.mode not in allowed_modes:
         raise RequestError(f"mode {req.mode!r} tidak diizinkan (boleh: {', '.join(allowed_modes)})")
 

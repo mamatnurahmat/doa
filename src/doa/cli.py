@@ -209,13 +209,15 @@ async def cmd_build(a: argparse.Namespace) -> None:
         sys.exit(f"❌ BUILD_MODE tidak dikenal: {mode!r} (pakai cloud atau local)")
     req = BuildRequest(repo=a.repo, ref=a.ref, rebuild=a.rebuild, platform=a.platform or s.platform,
                        build_args=a.build_arg or [], requested_by=getpass.getuser(), mode=mode)
+    from .service import validate
+
+    validate(req)                  # juga di mode klien: build-arg kredensial ditolak sebelum dikirim ke API
     api = _api()
     if api:
         info = await asyncio.to_thread(api.start_build, dataclasses.asdict(req))
     else:
-        from .service import start_build, validate
+        from .service import start_build
 
-        validate(req)
         info = await start_build(await connect(), req)
     where = "Docker Build Cloud" if info["mode"] == "cloud" else "worker (lokal)"
     if info["started"]:
@@ -291,6 +293,12 @@ async def follow(wf_id: str, interval: float = 3.0) -> None:
     if err.get("type") == "QuotaExceeded":
         print("   Kuota Docker Build Cloud habis. Cek sisa menit di dashboard dan ringkasan pemakaian: doa quota")
         print("   Alternatif tanpa kuota: build di worker → doa build <repo> <ref> --local")
+    elif "BuildKit secret" in err["message"]:
+        from .safety import MIGRATION_HINT
+
+        print("\n" + "\n".join("   " + line for line in MIGRATION_HINT.splitlines()))
+    elif "kredensial tercatat" in err["message"]:
+        print("   Segera rotasi token yang terekspos dan hapus tag image tersebut dari registry.")
     sys.exit(1)
 
 
@@ -404,7 +412,8 @@ def build_parser() -> argparse.ArgumentParser:
     b.add_argument("ref", help="branch atau tag")
     b.add_argument("--rebuild", action="store_true", help="paksa build walau tag sudah ada")
     b.add_argument("--platform", help="default BUILD_PLATFORM")
-    b.add_argument("--build-arg", action="append", metavar="KEY=VALUE")
+    b.add_argument("--build-arg", action="append", metavar="KEY=VALUE",
+                   help="build-arg tambahan; nama mirip kredensial (TOKEN, PASSWORD, SECRET, …) ditolak")
     b.add_argument("--follow", action="store_true", help="langsung ikuti progres")
     bm = b.add_mutually_exclusive_group()
     bm.add_argument("--local", action="store_true",

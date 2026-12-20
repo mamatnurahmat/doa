@@ -293,7 +293,7 @@ Aturan yang sama dengan bq:
 |---|---|
 | Tag image | `ref_id` = REF bila cocok `^v\d`, selain itu `sha[:7]`; image = `DOCKERHUB_ORG/IMAGE:ref_id` dengan IMAGE dari cicd.json atau nama repo |
 | BRANCH | `v*` → production · develop/staging/sandbox → sama · `development` pada repo yang cocok FE_REPO_MATCH → develop · lainnya → staging |
-| Build-arg | BRANCH, PORT, PORT2, PROJECT (dari cicd.json bila ada), GITHUB_USER dan GITHUB_TOKEN tanpa nilai, lalu `--build-arg` tambahan |
+| Build-arg | BRANCH, PORT, PORT2, PROJECT (dari cicd.json bila ada), lalu `--build-arg` tambahan. **Tidak ada build-arg kredensial** (mode aman, [SECURITY.md](SECURITY.md)): kredensial hanya BuildKit secret |
 
 ### 5.4 Status `progress`
 
@@ -350,6 +350,8 @@ flowchart TD
   A2 --> A3["daftar masking = 2 token<br/>mkdtemp = DOCKER_CONFIG<br/>env proses + GITHUB_USER, GITHUB_TOKEN, GIT_AUTH_TOKEN"]
   A3 --> A4["buka log mode append<br/>~/.doa/logs/WF_ID/RUN_ID.log"]
   A4 --> A5["emit header: attempt, waktu UTC, image, sha"]
+  A5 --> PF{"pre-flight Dockerfile<br/>ARG kredensial dipakai<br/>tanpa secret mount?"}
+  PF -- "ya" --> EPF["raise UnsafeDockerfile<br/>non-retryable, sebelum login"]
   A5 --> HB[["task heartbeat paralel<br/>tiap 5 detik: step, lines, elapsed_s, tail 5, log"]]
   A5 --> L1["docker login -u USER --password-stdin"]
   L1 -- "rc bukan 0" --> E1["raise TransientBuildError"]
@@ -400,6 +402,7 @@ detik). Contoh nilai `step` yang terbaca: `[builder 8/8] RUN krakend check -c /t
 <buildx> build
   --builder cloud-ORG-BUILDER            ← CLOUD_BUILDER
   --progress=plain --no-cache            ← tetap (sama dengan bq)
+  --provenance=mode=min                  ← mode aman: nilai build-arg tidak dicatat di attestation
   --memory 4g --cpu-period 100000 --cpu-quota 200000   ← BUILD_MEMORY / BUILD_CPU_PERIOD / BUILD_CPU_QUOTA
   --platform linux/amd64                 ← --platform atau BUILD_PLATFORM
   --secret id=GIT_AUTH_TOKEN,env=GIT_AUTH_TOKEN         ← hanya GIT_CONTEXT=https
@@ -408,8 +411,8 @@ detik). Contoh nilai `step` yang terbaca: `[builder 8/8] RUN krakend check -c /t
   --secret id=github_token,env=GITHUB_TOKEN
   --build-arg BRANCH=develop             ← aturan BRANCH (bisa di-override --build-arg BRANCH=…)
   --build-arg PORT=8010 --build-arg PROJECT=demo        ← cicd.json
-  --build-arg GITHUB_USER --build-arg GITHUB_TOKEN      ← nilai dari env proses, bukan argv
-  --build-arg KEY=VALUE …                ← --build-arg tambahan dari CLI
+  --build-arg KEY=VALUE …                ← --build-arg tambahan; nama mirip kredensial ditolak
+  (tidak ada --build-arg GITHUB_USER/GITHUB_TOKEN: kredensial hanya lewat --secret di atas)
   -t ORG/IMAGE:TAG --push -f Dockerfile
   https://github.com/ORG/REPO.git#REF    ← GIT_CONTEXT=https (ssh: git@github.com:ORG/REPO.git#REF)
 ```
@@ -624,10 +627,11 @@ flowchart LR
 | Aturan | Penerapan |
 |---|---|
 | Tidak ada kredensial di payload Temporal | Model data tidak punya field kredensial; activity membaca token sendiri |
-| Tidak ada kredensial di argv | `--build-arg GITHUB_TOKEN` tanpa nilai; `--secret …,env=…`; `docker login --password-stdin` |
+| Tidak ada kredensial di argv | `--secret …,env=…`; `docker login --password-stdin` |
+| Tidak ada kredensial di image | Tanpa build-arg kredensial, `--provenance=mode=min`, pre-flight Dockerfile, pemeriksaan history/provenance setelah push ([SECURITY.md](SECURITY.md)) |
 | Tidak ada kredensial di log/heartbeat | Setiap baris dimasking sebelum ditulis; heartbeat memakai tail yang sudah dimasking |
 | Bersih setelah build | `docker logout` dan hapus `DOCKER_CONFIG` di blok `finally` |
-| Perhatian pengguna | **Jangan** mengirim rahasia lewat `--build-arg KEY=VALUE`: nilainya masuk input workflow dan history |
+| Build-arg dari pengguna | Nama mirip kredensial (TOKEN, PASSWORD, SECRET, KEY, `*_USER`) ditolak di CLI dan API, karena nilainya masuk input workflow dan metadata image |
 
 Verifikasi POC: 0 token ditemukan di file log dan di 35 event history.
 

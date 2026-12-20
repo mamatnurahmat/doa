@@ -250,7 +250,7 @@ Tutup terminal, buka lagi, lalu cek:
 doa --version
 ```
 
-Hasilnya harus seperti `doa 0.2.0`.
+Hasilnya harus seperti `doa 0.2.1`.
 
 ## 5. Langkah 3 — buat token
 
@@ -445,7 +445,7 @@ Hal yang perlu diketahui:
 | Build ulang walau tag sudah ada | `doa build REPO REF --rebuild` |
 | Build di mesin worker, tanpa kuota Build Cloud | `doa build REPO REF --local` |
 | Langsung ikuti progres | tambahkan `--follow` |
-| Tambah build-arg | `--build-arg KEY=VALUE` (jangan untuk rahasia) |
+| Tambah build-arg | `--build-arg KEY=VALUE` (nama mirip kredensial ditolak, lihat [SECURITY.md](SECURITY.md)) |
 | Ikuti build yang berjalan | `doa follow WORKFLOW_ID` |
 | Status sekali lihat (JSON) | `doa status WORKFLOW_ID` |
 | 10 build terakhir | `doa list` |

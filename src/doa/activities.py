@@ -1,9 +1,11 @@
 """Activity build: resolve source → cek image → build Docker Build Cloud → verifikasi.
 
-Perintah buildx disusun sama dengan `bq <repo> <ref> --remote --cloud`: builder cloud,
---no-cache, resource limit, secret netrc/github_user/github_token, build-arg
-BRANCH/PORT/PORT2/PROJECT/GITHUB_USER/GITHUB_TOKEN, tag, --push. Kredensial hanya lewat
-environment proses: tidak masuk argv, log, input/hasil workflow, maupun heartbeat.
+Perintah buildx disusun seperti `bq <repo> <ref> --remote --cloud` (builder cloud, --no-cache,
+resource limit, build-arg BRANCH/PORT/PORT2/PROJECT, tag, --push) dengan MODE AMAN:
+kredensial hanya lewat BuildKit secret (GIT_AUTH_TOKEN, netrc, github_user, github_token), tidak
+pernah sebagai build-arg, dan provenance `mode=min`. Sebelum build, Dockerfile diperiksa (pre-flight);
+setelah push, history dan provenance image diperiksa agar tidak memuat nilai token.
+Kredensial tidak masuk argv, log, input/hasil workflow, maupun heartbeat.
 """
 from __future__ import annotations
 
@@ -22,7 +24,7 @@ from pathlib import Path
 from temporalio import activity
 from temporalio.exceptions import ApplicationError
 
-from . import remote
+from . import remote, safety
 from .config import Settings, secret, settings
 from .models import BuildOutput, BuildRequest, BuildSpec, ImageInfo, RefCheck, SourceInfo, VerifyRequest
 
@@ -128,7 +130,13 @@ def build_argv(spec: BuildSpec, s: Settings) -> list[str]:
         context = f"git@github.com:{src.full_repo}.git#{src.ref}"
     else:
         context = f"https://github.com/{src.full_repo}.git#{src.ref}"
-    argv = [s.buildx_bin, "build", "--builder", builder_name(s, spec.mode), "--progress=plain", "--no-cache"]
+    bad = safety.credential_build_args(spec.build_args)
+    if bad:
+        raise ApplicationError(f"build-arg kredensial ditolak (mode aman): {', '.join(bad)}",
+                               type="UnsafeBuildArg", non_retryable=True)
+    # provenance mode=min: nilai build-arg tidak dicatat di attestation (mode=max mencatatnya)
+    argv = [s.buildx_bin, "build", "--builder", builder_name(s, spec.mode), "--progress=plain", "--no-cache",
+            "--provenance=mode=min"]
     if spec.mode != "local":            # sama dengan bq; di mode lokal batas resource ada di builder
         argv += ["--memory", s.build_memory, "--cpu-period", s.build_cpu_period, "--cpu-quota", s.build_cpu_quota]
     if spec.platform:
@@ -137,6 +145,8 @@ def build_argv(spec: BuildSpec, s: Settings) -> list[str]:
         argv += ["--secret", "id=GIT_AUTH_TOKEN,env=GIT_AUTH_TOKEN"]
     if s.netrc and Path(s.netrc).is_file():
         argv += ["--secret", f"id=netrc,src={s.netrc}"]
+    # Kredensial GitHub HANYA sebagai BuildKit secret (tidak masuk layer, history, maupun provenance).
+    # Sengaja tidak ada --build-arg GITHUB_USER/GITHUB_TOKEN: nilainya akan tersimpan di registry.
     argv += ["--secret", "id=github_user,env=GITHUB_USER", "--secret", "id=github_token,env=GITHUB_TOKEN"]
     extra = list(spec.build_args)
     if not any(a.startswith("BRANCH=") for a in extra):
@@ -144,13 +154,33 @@ def build_argv(spec: BuildSpec, s: Settings) -> list[str]:
     for key in ("PORT", "PORT2", "PROJECT"):
         if src.cicd.get(key):
             argv += ["--build-arg", f"{key}={src.cicd[key]}"]
-    for key in ("GITHUB_USER", "GITHUB_TOKEN"):      # nilai diambil buildx dari env (seperti bq)
-        if not any(a.startswith(f"{key}=") for a in extra):
-            argv += ["--build-arg", key]
     for a in extra:
         argv += ["--build-arg", a]
     argv += ["-t", src.image, "--push", "-f", "Dockerfile", context]
     return argv
+
+
+def dockerfile_preflight(src: SourceInfo) -> safety.DockerfileScan | None:
+    """Baca Dockerfile pada commit yang akan di-build; None bila tidak ada (buildx yang akan melapor)."""
+    text = remote.read_text(src.full_repo, src.sha, "Dockerfile")
+    return None if text is None else safety.scan_dockerfile(text)
+
+
+def image_security(buildx: str, builder: str, image: str, env: dict, secrets: list[str]) -> dict:
+    """Periksa image yang baru di-push: provenance & history tidak memuat kredensial. Nilai tidak dicetak."""
+    blobs = {}
+    for label, fmt in (("history", "{{json .Image}}"), ("provenance", "{{json .Provenance}}")):
+        out = subprocess.run([buildx, "imagetools", "inspect", "--builder", builder, image, "--format", fmt],
+                             capture_output=True, text=True, timeout=120, env=env)
+        if out.returncode != 0:
+            return {"scan": "gagal", "detail": (out.stderr or out.stdout).strip()[-200:]}
+        blobs[label] = out.stdout
+    return {
+        "scan": "ok",
+        "provenance": safety.provenance_mode(blobs["provenance"]),
+        "credential_build_args": safety.provenance_credential_args(blobs["provenance"]),
+        "secret_values_found": safety.leaked_in(blobs, secrets),
+    }
 
 
 def docker_host(env: dict) -> str:
@@ -231,7 +261,21 @@ async def _build(spec: BuildSpec) -> BuildOutput:
             emit(f"🖥  build lokal di worker · builder {builder} · docker host {host or '(default)'}")
         hb = asyncio.create_task(heartbeat())
         rc = 1
+        security: dict = {}
         try:
+            state["step"] = "cek Dockerfile"
+            scan = await asyncio.to_thread(dockerfile_preflight, spec.source)
+            if scan is None:
+                emit("⚠ Dockerfile tidak ditemukan lewat GitHub API; pre-flight dilewati")
+            else:
+                emit(("🛑 " if scan.blocked else "🔒 ") + scan.summary())
+                security["dockerfile"] = {"credential_args": scan.cred_args, "used": scan.used,
+                                          "secret_mount": scan.secret_mount}
+                if scan.blocked:
+                    for hint in safety.MIGRATION_HINT.splitlines():
+                        emit("   " + hint)
+                    raise ApplicationError(scan.summary(), {"log": str(log_path)},
+                                           type="UnsafeDockerfile", non_retryable=True)
             state["step"] = "docker login"
             if await _exec(["docker", "login", "-u", hub_user, "--password-stdin"], env, emit, stdin=hub_token) != 0:
                 raise ApplicationError("docker login Docker Hub gagal", type="TransientBuildError")
@@ -261,6 +305,22 @@ async def _build(spec: BuildSpec) -> BuildOutput:
                 await proc.wait()
                 emit("⛔ dibatalkan (activity cancelled)")
                 raise
+            if rc == 0:
+                state["step"] = "cek kebocoran kredensial"
+                sec = await asyncio.to_thread(image_security, s.buildx_bin, builder, spec.source.image, env,
+                                              [gh_token, hub_token])
+                security.update(sec)
+                if sec.get("scan") != "ok":
+                    emit(f"⚠ pemeriksaan image gagal: {sec.get('detail', '')}")
+                elif sec["secret_values_found"] or sec["credential_build_args"]:
+                    emit(f"🛑 kredensial tercatat di image: {sec['secret_values_found'] or sec['credential_build_args']}")
+                    raise ApplicationError(
+                        f"kredensial tercatat di {spec.source.image} "
+                        f"({', '.join(sec['secret_values_found'] or sec['credential_build_args'])}): "
+                        "rotasi token dan hapus tag ini", type="SecretLeak", non_retryable=True)
+                else:
+                    emit(f"🔒 image bersih: provenance={sec['provenance']}, tanpa build-arg kredensial, "
+                         "tanpa nilai token di history/provenance")
         finally:
             hb.cancel()
             await _exec(["docker", "logout"], env, lambda _l: None)
@@ -282,7 +342,8 @@ async def _build(spec: BuildSpec) -> BuildOutput:
             non_retryable=not transient,
         )
     return BuildOutput(image=spec.source.image, duration_s=round(time.monotonic() - t0, 1),
-                       log_path=str(log_path), log_lines=state["lines"], argv=" ".join(["<buildx>", *argv[1:]]))
+                       log_path=str(log_path), log_lines=state["lines"], argv=" ".join(["<buildx>", *argv[1:]]),
+                       security=security)
 
 
 @activity.defn

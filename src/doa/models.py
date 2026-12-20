@@ -52,6 +52,7 @@ class BuildOutput:
     log_path: str
     log_lines: int
     argv: str                       # perintah buildx (nilai kredensial tidak ada di argv)
+    security: dict = field(default_factory=dict)   # pre-flight Dockerfile + pemeriksaan image setelah push
 
 
 @dataclass
