@@ -101,6 +101,18 @@ Contoh `follow`:
 Workflow id `build-<repo>-<tag>`: selama berjalan, permintaan yang sama menempel ke run yang
 ada (tidak ada build ganda ke tag yang sama). Setiap eksekusi punya `run_id` unik.
 
+## Alur DevSecOpsWorkflow
+
+| Langkah | Isi | Bila gagal |
+|---|---|---|
+| `resolve_scan` | sha ref, env + tag (aturan sama dengan pipeline DevSecOps lama), image `<org>/<repo>:<tag>`; master/main dilewati kecuali `--force` | workflow gagal |
+| `scan_source` | clone commit (depth 1), `trivy fs` (vuln, secret, misconfig), `semgrep` (`p/default`) | dicatat, lanjut |
+| `scan_image` | `trivy image` (vuln), 6 percobaan berjarak 10 detik | lanjut tanpa image scan |
+| `publish_report` | `<repo>/<env>/latest.md` + `history/` + raw JSON di `REPORT_REPO`, notifikasi `NOTIF_URL`, `SCAN_HOOK` | dicatat |
+| gerbang | `--fail-on CRITICAL\|HIGH` → workflow gagal bila ada temuan di atas ambang (laporan tetap terbit) | — |
+
+Workflow id `scan-<repo>-<tag>`. Rincian, diagram, dan hasil uji: [docs/PRD-devsecops.md](docs/PRD-devsecops.md).
+
 ## Pengembangan
 
 ```bash

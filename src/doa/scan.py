@@ -347,7 +347,8 @@ async def scan_source(t: ScanTarget) -> list[ScanPart]:
         if "trivy-fs" in t.scanners:
             out = work / "trivy-fs.json"
             rc = await r.run("trivy fs", [s.trivy_bin, "fs", "--scanners", s.trivy_fs_scanners, "--skip-dirs", ".git",
-                                          "--format", "json", "--output", str(out), "--quiet", str(src_dir)], tool_env)
+                                          "--format", "json", "--output", str(out), "--quiet", "."], tool_env,
+                             cwd=str(src_dir))
             data = load_json(out)
             if data is None:
                 out.unlink(missing_ok=True)
@@ -355,8 +356,11 @@ async def scan_source(t: ScanTarget) -> list[ScanPart]:
                                   "" if data else f"trivy fs gagal (rc={rc})"))
         if "semgrep" in t.scanners:
             out = work / "semgrep.json"
+            # dijalankan dari folder sumber dengan target "." → path temuan relatif terhadap root repo
+            # (bukan folder kerja ber-run-id), sehingga laporan antar-run bisa dibandingkan
             rc = await r.run("semgrep", [s.semgrep_bin, "scan", "--config", s.semgrep_config, "--metrics", "off",
-                                         "--json", "--output", str(out), "--quiet", str(src_dir)], tool_env)
+                                         "--json", "--output", str(out), "--quiet", "."], tool_env,
+                             cwd=str(src_dir))
             data = load_json(out)
             if data is None:                           # 0 = bersih, 1 = ada temuan, 2+ = error tooling
                 out.unlink(missing_ok=True)

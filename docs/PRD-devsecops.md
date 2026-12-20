@@ -1,6 +1,7 @@
 # PRD — doa DevSecOps scan (`DevSecOpsWorkflow`)
 
-Status: **0.3.0**. Melengkapi [PRD.md](PRD.md) (build) dan [SECURITY.md](SECURITY.md) (mode aman build).
+Status: **0.3.1** — berjalan di cluster (fase 1: scan manual). Kondisi terkini dan hasil uji: §10.
+Melengkapi [PRD.md](PRD.md) (build) dan [SECURITY.md](SECURITY.md) (mode aman build).
 
 ## 1. Latar belakang
 
@@ -111,7 +112,9 @@ flowchart TD
 | `cleanup_scan` | 2 menit | — | 3× | — |
 
 Semgrep exit 0 (bersih) dan 1 (ada temuan) dianggap sukses; JSON tidak valid dibuang. Trivy fs yang gagal
-tidak menghentikan Semgrep.
+tidak menghentikan Semgrep. Trivy fs dan Semgrep dijalankan dari root clone dengan target `.` (sejak 0.3.1),
+sehingga path temuan relatif terhadap repo (`base/app.yaml`, bukan folder kerja ber-run-id) dan laporan
+antar-run bisa dibandingkan baris per baris.
 
 ### `doa build --scan`
 
@@ -204,3 +207,42 @@ curl -sS "$DOA_API_URL/v1/scans/scan-api-gateway-9b838f4" -H "Authorization: Bea
 - Rollout bertahap: fase 1 manual (`doa scan`, `--scan`) berdampingan dengan pipeline lama; fase 2 trigger
   webhook dipindah ke `/v1/scans` di belakang flag setelah hasil paritas cocok.
 - Rollback: hapus worker scan dan route `/v1/scans` di gateway; pipeline lama tetap berjalan di fase 1.
+
+## 10. Kondisi terkini & hasil uji (2026-12-20)
+
+### Yang sudah berjalan
+
+| Komponen | Status |
+|---|---|
+| `DevSecOpsWorkflow` + activity `resolve_scan`, `scan_source`, `scan_image`, `publish_report`, `cleanup_scan` | ✔ 0.3.0, perbaikan path 0.3.1 |
+| CLI `doa scan`, `doa scans`, `doa build --scan`, `doa worker --role scan`, `doa follow/status scan-…` | ✔ |
+| API `POST/GET /v1/scans`, `GET /v1/scans/<id>`; `POST /v1/builds` dengan `scan: true` | ✔ |
+| Image target `scanner` (Trivy 0.58.1, Semgrep 1.175.0, git, openssh) | ✔ |
+| Worker scan di Kubernetes (queue `devsecops`, kredensial bot yang sama dengan pipeline lama) | ✔ fase 1 |
+| Route gateway `/doa/v1/scans*` dengan rate limit per token | ✔ |
+| Trigger webhook otomatis ke `/v1/scans` (menggantikan pipeline lama) | ✖ fase 2, belum |
+
+### Hasil uji
+
+| Uji | Hasil |
+|---|---|
+| Unit + integrasi (`pytest`, 62 test; 8 khusus scan: activity end-to-end dengan Trivy/Semgrep palsu, repo laporan bare, server notifikasi) | ✔ lulus |
+| Token tidak muncul di argv Trivy, file log, maupun heartbeat | ✔ diuji otomatis |
+| Endpoint gateway: tanpa token 401, POST tanpa header `Authorization` 429, id tidak ada 404, input salah 400 | ✔ |
+| Paritas 3 repo yang punya laporan pipeline lama (1 gateway, 2 service Go), commit sama | CVE image, CVE source, dan SAST **identik** di ketiganya; 1 repo gateway tambahan tanpa laporan lama juga selesai normal |
+| Scan nyata dari cluster: laporan ter-commit, notifikasi terkirim, hook sinkron CVE | ✔ 1 m 40 d; hook melaporkan 0 temuan baru (konsisten dengan katalog dari pipeline lama) |
+
+Selisih yang diketahui:
+
+- **Secrets / misconfiguration** di satu dari tiga repo (service Go): doa menemukan lebih banyak (2 vs 1 secret pada file yang
+  sama, 64 vs 22 misconfig pada file yang sama). Arahnya superset (tidak ada temuan lama yang hilang). Dugaan:
+  bundle checks Trivy yang diunduh saat scan berbeda versi; belum dibuktikan.
+- **Path temuan Semgrep** di 0.3.0 memuat folder kerja ber-run-id. Diperbaiki di 0.3.1 (path relatif root repo).
+
+### Pekerjaan berikutnya
+
+1. Fase 2: trigger webhook memanggil `/v1/scans` di belakang flag; pipeline lama dimatikan setelah 1–2 minggu
+   hasil berdampingan cocok.
+2. Telusuri selisih secrets/misconfig (sematkan versi bundle checks Trivy bila perlu).
+3. Tulis `report_url` ke tahap `scan` di pencatat stage pipeline (saat ini hanya ada di hasil workflow dan notifikasi).
+4. Gerbang `fail_on` di `doa build --scan` untuk rilis production (saat ini scan child selalu report-only).

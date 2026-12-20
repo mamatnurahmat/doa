@@ -13,6 +13,9 @@ flowchart LR
   W["Deployment doa-worker<br/>doa worker --grace 600"] -->|long-poll| T
   W -->|buildx driver cloud| BC["Docker Build Cloud"]
   BC -->|push| R[("Docker Hub")]
+  S["Deployment doa-scanner (opsional)<br/>doa worker --role scan"] -->|long-poll queue scan| T
+  S -->|trivy image| R
+  S -->|commit laporan| RP[("Repo laporan")]
 ```
 
 ## 1. Image

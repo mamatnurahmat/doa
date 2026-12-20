@@ -95,3 +95,10 @@ Bila muncul `build-arg:GITHUB_TOKEN` (atau kredensial lain), anggap token itu bo
 1. Cabut (revoke) token tersebut dan buat yang baru.
 2. Hapus tag image yang terdampak, atau build ulang dengan Dockerfile yang sudah dimigrasi.
 3. Periksa pipeline yang membuatnya: jangan pakai `--provenance=mode=max` bersama build-arg kredensial.
+
+## DevSecOps scan
+
+`doa scan` / `DevSecOpsWorkflow` (v0.3) memakai aturan yang sama: token git hanya lewat `GIT_ASKPASS` atau
+key SSH yang disalin ke file 0600 sementara, token registry hanya lewat `TRIVY_USERNAME`/`TRIVY_PASSWORD`,
+log dimasking, dan folder kerja dihapus setelah scan. Raw JSON Trivy fs bisa memuat potongan secret yang
+ditemukan di repo, jadi repo laporan (`REPORT_REPO`) **wajib privat**. Rincian: [PRD-devsecops.md](PRD-devsecops.md#8-keamanan).

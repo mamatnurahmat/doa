@@ -453,6 +453,11 @@ Hal yang perlu diketahui:
 | Ubah nilai untuk satu perintah saja | `doa -c BUILD_MEMORY=8g build …` |
 | Cek kesiapan | `doa doctor` |
 | Perkiraan pemakaian & kuota Docker Build Cloud | `doa quota` |
+| DevSecOps scan (Trivy + Semgrep) sebuah branch / tag | `doa scan REPO REF --follow` |
+| Build lalu langsung scan | `doa build REPO REF --scan --follow` |
+| Hanya sebagian scanner | `doa scan REPO REF --only trivy-fs,semgrep` |
+| Gagal (exit 1) bila ada temuan CRITICAL | `doa scan REPO REF --fail-on CRITICAL --follow` |
+| 10 scan terakhir | `doa scans` |
 
 Log build lengkap tersimpan di `~/.doa/logs/<workflow_id>/` pada komputer yang menjalankan worker.
 
@@ -492,6 +497,10 @@ Setelah menghapus, cabut juga token yang tidak dipakai lagi di halaman token Git
 | `buildx exit 1` | error di Dockerfile atau kode aplikasi | baca log di `~/.doa/logs/…`; perbaiki repo, jalankan lagi |
 | Simbol ✔/✖ tampil sebagai kotak (Windows) | terminal lama | pakai Windows Terminal |
 | `HTTP 404` saat `doa build` | nama repo atau branch/tag salah, atau token tak punya akses | cek ejaan; pastikan token bisa membaca repo |
+| Scan diam di RUNNING tanpa langkah | tidak ada worker scan pada `TEMPORAL_SCAN_QUEUE` | minta admin memeriksa worker scan, atau jalankan `doa worker --role scan` (butuh trivy, semgrep) |
+| `⏭ master/main tidak di-scan` | branch rilis dipindai lewat tag `v*` | scan tag-nya, atau tambahkan `--force` |
+| Langkah `scan_image` gagal, laporan menulis "_scan tidak tersedia_" untuk image | image `<org>/<repo>:<tag>` belum ada di registry | build dulu (`doa build REPO REF --scan`), lalu scan ulang |
+| `gerbang fail_on=CRITICAL gagal` | ada temuan di atas ambang | laporan tetap terbit; perbaiki dependensi / base image lalu scan ulang |
 
 Masih buntu? Jalankan `doa doctor`, lalu kirim hasilnya ke tim DevOps. Hasil `doa doctor` dan
 `doa config show` aman dibagikan karena token sudah disamarkan.

@@ -2,11 +2,11 @@
 
 | | |
 |---|---|
-| Status | v0.1 (build) siap dipakai · v0.2–v0.4 direncanakan |
+| Status | v0.3.1: build (cloud / lokal), API + CLI mode klien, mode aman build, DevSecOps scan — berjalan di cluster · ReleaseWorkflow (v0.2) dan v0.4 direncanakan |
 | Tanggal | 2026-12-20 |
 | Pemilik | @mamatnurahmat |
 | Repo | https://github.com/mamatnurahmat/doa |
-| Dokumen terkait | [PRD-build.md](PRD-build.md) (rincian proses build) · [QUICKSTART.md](QUICKSTART.md) (pemasangan pengguna baru) |
+| Dokumen terkait | [PRD-build.md](PRD-build.md) (rincian proses build) · [PRD-devsecops.md](PRD-devsecops.md) (DevSecOps scan) · [SECURITY.md](SECURITY.md) (mode aman) · [DEPLOY.md](DEPLOY.md) (Kubernetes + API) · [QUICKSTART.md](QUICKSTART.md) (pemasangan pengguna baru) |
 
 ## 1. Ringkasan
 
@@ -152,10 +152,12 @@ Global: `doa [-c KEY=VALUE]… [--env-file PATH] <perintah>`, `doa --version`.
 | `config path` | lokasi file | 0 |
 | `doctor` | izin file, key wajib, buildx cloud, docker CLI, GitHub, Docker Hub, namespace Temporal | 0 semua ✔ / 1 |
 | `tunnel` | `kubectl port-forward svc/<service> <port>:7233` dengan sambung ulang | berjalan terus |
-| `worker [--concurrency N] [--grace S]` | worker BuildWorkflow + activity; SIGTERM → berhenti ambil tugas, tunggu build berjalan maks S detik | berjalan terus |
+| `worker [--role build\|scan] [--concurrency N] [--grace S]` | `build` (default): BuildWorkflow di `TEMPORAL_TASK_QUEUE`; `scan`: DevSecOpsWorkflow di `TEMPORAL_SCAN_QUEUE` (butuh trivy, semgrep, git). SIGTERM → berhenti ambil tugas, tunggu tugas berjalan maks S detik | berjalan terus |
 | `api [--listen HOST:PORT]` | server HTTP untuk CLI mode klien (lihat [DEPLOY.md](DEPLOY.md)) | berjalan terus |
-| `build <repo> <ref> [--rebuild] [--local\|--cloud] [--platform P] [--build-arg K=V]… [--follow]` | mulai build async; cetak `workflow_id`, `run_id`. Default Docker Build Cloud (`BUILD_MODE`), `--local` = build di worker | 0 |
-| `follow <id> [--interval S]` | cetak langkah, log buildx (worker lokal) atau ringkasan heartbeat (worker remote), lalu hasil JSON | 0 sukses / 1 gagal |
+| `build <repo> <ref> [--rebuild] [--local\|--cloud] [--platform P] [--build-arg K=V]… [--scan] [--follow]` | mulai build async; cetak `workflow_id`, `run_id`. Default Docker Build Cloud (`BUILD_MODE`), `--local` = build di worker, `--scan` = DevSecOps scan setelah image siap (child workflow) | 0 |
+| `scan <repo> <ref> [--only S1,S2] [--fail-on CRITICAL\|HIGH] [--force] [--follow]` | DevSecOps scan async (Trivy fs + image, Semgrep) → laporan, notifikasi, hook ([PRD-devsecops.md](PRD-devsecops.md)) | 0 / 1 gerbang gagal (dengan `--follow`) |
+| `scans [--limit N]` | scan terakhir: status, env, jumlah CRITICAL/HIGH | 0 |
+| `follow <id> [--interval S]` | build (`build-…`) atau scan (`scan-…`): cetak langkah, log (worker lokal) atau ringkasan heartbeat (worker remote), lalu hasil JSON; build dengan `--scan` menyambung ke scan | 0 sukses / 1 gagal |
 | `status <id>` | JSON: status, memo, progress, heartbeat | 0 |
 | `list [--limit N]` | build terakhir | 0 |
 | `quota [--days N]` | perkiraan pemakaian Docker Build Cloud dari riwayat Temporal (default 7 hari), jumlah build terhenti kuota, dan link dashboard untuk sisa menit | 0 |
@@ -188,7 +190,16 @@ Identitas & konkurensi: workflow id `build-<repo>-<ref_id>`, `id_conflict_policy
 (CLI menempel ke run yang sedang berjalan), `id_reuse_policy=ALLOW_DUPLICATE` (rebuild berikutnya
 boleh). Query `progress` mengembalikan status, image, sha, error, dan daftar langkah bertimestamp.
 
-### 8.2 ReleaseWorkflow (v0.2, rencana)
+### 8.2 DevSecOpsWorkflow (v0.3)
+
+Input `ScanRequest{repo, ref, scanners, fail_on, force, requested_by}`; tidak ada kredensial. Workflow id
+`scan-<repo>-<tag>` (aturan tag/env sama dengan pipeline DevSecOps lama; master/main dilewati kecuali `force`).
+Langkah: `resolve_scan` → `scan_source` (Trivy fs + Semgrep) → `scan_image` (Trivy image) → `publish_report`
+(repo laporan, notifikasi, `SCAN_HOOK`) → `cleanup_scan` → gerbang `fail_on` opsional. Kegagalan satu scanner
+dicatat di laporan tanpa menghentikan yang lain. Dipicu juga oleh `BuildWorkflow` bila `scan=true`
+(child, `ParentClosePolicy.ABANDON`, patch `doa-scan-child-v1`). Spesifikasi lengkap: [PRD-devsecops.md](PRD-devsecops.md).
+
+### 8.3 ReleaseWorkflow (v0.2, rencana)
 
 1. Baca HEAD branch default dan tag terakhir, hitung tag berikut (`--bump patch|minor|major`); tolak bila HEAD sudah bertag.
 2. **Gerbang persetujuan**: tunggu signal `approve`/`reject` maksimal 24 jam.
@@ -207,6 +218,9 @@ boleh). Query `progress` mengembalikan status, image, sha, error, dan daftar lan
 - `config set KEY` tanpa nilai memakai input tersembunyi agar token tidak masuk shell history.
 - Repo publik: `.env*` (kecuali `.env.example` dummy) dan `*.bak-*` di-ignore; test memastikan `.env.example` hanya dummy.
 - Verifikasi POC: 0 token ditemukan di file log dan di 35 event history Temporal.
+- DevSecOps scan (v0.3): token git lewat `GIT_ASKPASS` / key SSH 0600 sementara, token registry lewat
+  `TRIVY_USERNAME`/`TRIVY_PASSWORD`; folder kerja dihapus setelah scan. Raw JSON Trivy fs bisa memuat potongan
+  secret yang ditemukan, jadi repo laporan wajib privat.
 
 ## 10. Observability
 
@@ -239,6 +253,17 @@ Namespace Temporal dibuat sekali:
 
 POC: rebuild service API gateway branch develop, build 25 detik, total 28 detik, digest lama → baru terverifikasi di Docker Hub.
 
+### Kriteria penerimaan v0.3 (DevSecOps)
+
+| # | Kriteria | Hasil 2026-12-20 |
+|---|---|---|
+| D1 | Aturan env/tag dan format laporan sama dengan pipeline DevSecOps lama | ✔ diff laporan hanya tanggal, baris pemindai, path temuan |
+| D2 | Jumlah CVE (image, source) dan SAST sama untuk commit yang sama | ✔ 3 dari 3 repo pembanding identik |
+| D3 | Laporan ter-commit, notifikasi terkirim, hook sinkron CVE berjalan dari worker cluster | ✔ |
+| D4 | 0 kredensial di argv, log, heartbeat | ✔ test otomatis |
+| D5 | Endpoint gateway: 401 / 429 / 404 / 400 sesuai | ✔ |
+| D6 | Secrets/misconfig sama dengan pipeline lama | △ doa superset di 1 dari 3 repo (lihat PRD-devsecops §10) |
+
 ## 13. Risiko & mitigasi
 
 | Risiko | Mitigasi |
@@ -250,12 +275,16 @@ POC: rebuild service API gateway branch develop, build 25 detik, total 28 detik,
 | Rebuild menimpa digest tag yang sedang dipakai | Hanya dengan `--rebuild` eksplisit; digest sebelum/sesudah dicatat |
 | Retensi history 7 hari | Log lokal tetap; perpanjang retensi bila perlu audit lebih lama |
 | Build lokal memakai resource dan Docker milik mesin worker; `linux/amd64` di Apple Silicon lewat emulasi | Hanya bila diminta (`--local` / `BUILD_MODE=local`); batas memory/CPU di builder; `doa doctor` mengecek Docker daemon |
+| Scan doa dan pipeline lama menulis laporan yang sama selama masa transisi | Format identik; commit doa diberi akhiran `via doa` dan baris pemindai; history menyimpan keduanya |
+| Hasil misconfig/secret bergantung versi bundle checks Trivy yang diunduh saat scan | Selisih dicatat; opsi menyematkan versi bundle |
+| Semgrep memakai memori besar pada repo besar | Worker scan terpisah dengan limit memori sendiri, `--concurrency 2` |
 
 ## 14. Keputusan terbuka
 
 - **K1** ReleaseWorkflow: membuat tag memicu pipeline CI via webhook. Pilihan: (a) doa hanya membuat tag lalu memantau pipeline, atau (b) doa membangun image dan pipeline dilewati. Rekomendasi: (a) agar tidak ada build ganda ke tag yang sama.
-- **K2** Lokasi worker permanen (laptop vs pod) dan penyimpanan Secret.
+- **K2** ~~Lokasi worker permanen~~ → terjawab: worker build, worker scan, dan API berjalan sebagai pod; kredensial di Secret Kubernetes (sisa: ganti token pribadi dengan akun service).
 - **K3** Retensi namespace (7 hari vs 30 hari).
+- **K4** Kapan trigger webhook dipindah ke `/v1/scans` (fase 2) dan pipeline DevSecOps lama dimatikan.
 
 ## 15. Roadmap
 
@@ -265,6 +294,7 @@ POC: rebuild service API gateway branch develop, build 25 detik, total 28 detik,
 | v0.2 | ReleaseWorkflow + gerbang persetujuan, context build ber-sha, PR GitOps (tanpa merge) |
 | v0.2 (sebagian) | Dockerfile, `doa api` + CLI mode klien, worker graceful shutdown, panduan [DEPLOY.md](DEPLOY.md) |
 | v0.2.1 | Mode aman build: tanpa build-arg kredensial, pre-flight Dockerfile, pemeriksaan image ([SECURITY.md](SECURITY.md)) |
+| v0.3.1 | Path temuan Semgrep/Trivy relatif terhadap root repo (laporan antar-run bisa dibandingkan) |
 | v0.3.0 | DevSecOpsWorkflow (`doa scan`, `build --scan`, `/v1/scans`, worker `--role scan`): [PRD-devsecops.md](PRD-devsecops.md) |
 | v0.3 | Worker in-cluster di produksi tim, search attribute `Repo/Ref/ImageTag` |
 | v0.4 | Integrasi agent (MCP/skill), notifikasi selesai, pemantauan pipeline CI |

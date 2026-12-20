@@ -115,7 +115,9 @@ def _fake_tools(tmp_path):
     trivy = _exe(tmp_path / "trivy", out_arg + f'echo "$*" >> {tmp_path}/trivy.calls\n'
                  f'env | grep -c TRIVY_PASSWORD >> {tmp_path}/trivy.env\n'
                  f'case "$1" in fs) cp {data}/fs.json "$out" ;; image) cp {data}/image.json "$out" ;; esac\n')
-    semgrep = _exe(tmp_path / "semgrep", out_arg + f'[ "$EIO_BACKEND" = posix ] || exit 9\ncp {data}/sg.json "$out"\nexit 1\n')
+    semgrep = _exe(tmp_path / "semgrep", out_arg + f'[ "$EIO_BACKEND" = posix ] || exit 9\n'
+                   f'for last; do :; done; echo "$PWD $last" > {tmp_path}/semgrep.where\n'
+                   f'[ -f main.go ] || exit 8\ncp {data}/sg.json "$out"\nexit 1\n')
     return trivy, semgrep
 
 
@@ -177,6 +179,8 @@ def test_scan_activities_end_to_end(tmp_path):
     assert [(p.name, p.ok) for p in parts] == [("trivy-fs", True), ("semgrep", True)]
     assert parts[0].counts["CRITICAL"] == 1 and parts[1].counts["ERROR"] == 1
     assert not (tmp_path / "scans" / "scan-svc" / "run1" / "src").exists()       # clone dihapus
+    cwd, target = (tmp_path / "semgrep.where").read_text().split()
+    assert cwd.endswith("/run1/src") and target == "."                          # path temuan relatif root repo
 
     img = asyncio.run(env.run(scan.scan_image, t))
     assert img.ok and img.counts["HIGH"] == 1
