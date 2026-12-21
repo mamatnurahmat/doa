@@ -124,7 +124,22 @@ def builder_create_argv(s: Settings, mode: str = "cloud") -> list[str]:
     return [s.buildx_bin, "create", "--driver", "cloud", "--name", builder_name(s), s.cloud_builder]
 
 
-def build_argv(spec: BuildSpec, s: Settings) -> list[str]:
+def netrc_source(s: Settings) -> str:
+    """File netrc pengguna (BUILD_NETRC) bila ada; kosong = doa membuat netrc sementara saat build."""
+    return s.netrc if s.netrc and Path(s.netrc).is_file() else ""
+
+
+def write_temp_netrc(path: str, user: str, token: str) -> None:
+    """netrc sementara (0600) dari GITHUB_USER/GITHUB_TOKEN, padanan langkah pipeline Tekton.
+
+    Hanya dikirim sebagai BuildKit secret `netrc` dan ikut terhapus bersama folder sementara build.
+    """
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(f"machine github.com login {user} password {token}\n")
+
+
+def build_argv(spec: BuildSpec, s: Settings, netrc: str = "") -> list[str]:
     src = spec.source
     if s.git_context == "ssh":
         context = f"git@github.com:{src.full_repo}.git#{src.ref}"
@@ -143,8 +158,12 @@ def build_argv(spec: BuildSpec, s: Settings) -> list[str]:
         argv += ["--platform", spec.platform]
     if s.git_context != "ssh":
         argv += ["--secret", "id=GIT_AUTH_TOKEN,env=GIT_AUTH_TOKEN"]
-    if s.netrc and Path(s.netrc).is_file():
-        argv += ["--secret", f"id=netrc,src={s.netrc}"]
+    # Secret `netrc` selalu tersedia: file BUILD_NETRC bila ada, selain itu netrc sementara dari
+    # GITHUB_USER/GITHUB_TOKEN (worker di cluster tidak punya ~/.netrc). Dockerfile Go standar bq
+    # memakai `RUN --mount=type=secret,id=netrc,target=/root/.netrc` untuk private module.
+    netrc = netrc_source(s) or netrc
+    if netrc:
+        argv += ["--secret", f"id=netrc,src={netrc}"]
     # Kredensial GitHub HANYA sebagai BuildKit secret (tidak masuk layer, history, maupun provenance).
     # Sengaja tidak ada --build-arg GITHUB_USER/GITHUB_TOKEN: nilainya akan tersimpan di registry.
     argv += ["--secret", "id=github_user,env=GITHUB_USER", "--secret", "id=github_token,env=GITHUB_TOKEN"]
@@ -222,8 +241,15 @@ async def _build(spec: BuildSpec) -> BuildOutput:
     hub_user, hub_token = secret("DOCKERHUB_USER"), secret("DOCKERHUB_TOKEN")
     if not local:
         secret("CLOUD_BUILDER")
-    argv, builder = build_argv(spec, s), builder_name(s, spec.mode)
-    host = await asyncio.to_thread(docker_host, dict(os.environ)) if local else ""
+    tmp = tempfile.mkdtemp(prefix="doa-")
+    # path saja dulu; file baru ditulis di dalam try yang finally-nya menghapus folder sementara
+    netrc = "" if netrc_source(s) else str(Path(tmp) / "netrc")
+    try:
+        argv, builder = build_argv(spec, s, netrc), builder_name(s, spec.mode)
+        host = await asyncio.to_thread(docker_host, dict(os.environ)) if local else ""
+    except BaseException:
+        shutil.rmtree(tmp, ignore_errors=True)
+        raise
 
     log_path = s.log_dir / info.workflow_id / f"{info.workflow_run_id}.log"
     log_path.parent.mkdir(parents=True, exist_ok=True)
@@ -232,7 +258,6 @@ async def _build(spec: BuildSpec) -> BuildOutput:
     state = {"lines": 0, "step": "prepare"}
     t0 = time.monotonic()
 
-    tmp = tempfile.mkdtemp(prefix="doa-")
     env = {**os.environ, "DOCKER_CONFIG": tmp, "GITHUB_USER": gh_user,
            "GITHUB_TOKEN": gh_token, "GIT_AUTH_TOKEN": gh_token}
     if host:
@@ -268,6 +293,8 @@ async def _build(spec: BuildSpec) -> BuildOutput:
         rc = 1
         security: dict = {}
         try:
+            if netrc:
+                write_temp_netrc(netrc, gh_user, gh_token)
             state["step"] = "cek Dockerfile"
             scan = await asyncio.to_thread(dockerfile_preflight, spec.source)
             if scan is None:

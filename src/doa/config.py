@@ -65,7 +65,7 @@ KEYS: list[Key] = [
     Key("BUILD_MEMORY", "4g", "build", "buildx --memory"),
     Key("BUILD_CPU_PERIOD", "100000", "build", "buildx --cpu-period"),
     Key("BUILD_CPU_QUOTA", "200000", "build", "buildx --cpu-quota"),
-    Key("BUILD_NETRC", "~/.netrc", "build", "file netrc untuk secret build (kosong = tidak dipakai)"),
+    Key("BUILD_NETRC", "~/.netrc", "build", "file netrc untuk secret build; bila tidak ada, dibuat sementara dari GITHUB_USER/GITHUB_TOKEN"),
     Key("FE_REPO_MATCH", "*-fe-*,*-web-*", "build", "pola nama repo frontend (branch development → BRANCH=develop)"),
     Key("DOA_LOG_DIR", "", "runtime", "folder log build (kosong = ~/.doa/logs)"),
     Key("DOA_LOG_STDOUT", "false", "runtime", "true = log build juga ditulis ke stdout (worker di container)"),

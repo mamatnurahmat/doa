@@ -1,3 +1,3 @@
 """doa (devops anything) — build & release image lewat Temporal workflow."""
 
-__version__ = "0.3.2"
+__version__ = "0.3.3"

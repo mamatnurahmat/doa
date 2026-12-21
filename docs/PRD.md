@@ -109,7 +109,7 @@ bq adalah CLI build yang berjalan sinkron di terminal. Masalah yang ditemukan:
 | GIT_CONTEXT | https | | | `https` (+secret `GIT_AUTH_TOKEN`) atau `ssh` (butuh `SSH_AUTH_SOCK`) |
 | BUILD_PLATFORM | linux/amd64 | | | platform default |
 | BUILD_MEMORY / BUILD_CPU_PERIOD / BUILD_CPU_QUOTA | 4g / 100000 / 200000 | | | sama dengan default bq |
-| BUILD_NETRC | ~/.netrc | | | secret build `netrc` bila file ada |
+| BUILD_NETRC | ~/.netrc | | | secret build `netrc` bila file ada; bila tidak ada (mis. worker di cluster), doa membuat netrc sementara 0600 dari GITHUB_USER/GITHUB_TOKEN dan menghapusnya setelah build (0.3.3) |
 | FE_REPO_MATCH | `*-fe-*,*-web-*` | | | pola repo frontend (branch `development` → `BRANCH=develop`) |
 | DOA_LOG_DIR | ~/.doa/logs | | | folder log build |
 | DOA_LOG_STDOUT | false | | | log build juga ke stdout (worker di container) |
@@ -294,6 +294,7 @@ POC: rebuild service API gateway branch develop, build 25 detik, total 28 detik,
 | v0.2 | ReleaseWorkflow + gerbang persetujuan, context build ber-sha, PR GitOps (tanpa merge) |
 | v0.2 (sebagian) | Dockerfile, `doa api` + CLI mode klien, worker graceful shutdown, panduan [DEPLOY.md](DEPLOY.md) |
 | v0.2.1 | Mode aman build: tanpa build-arg kredensial, pre-flight Dockerfile, pemeriksaan image ([SECURITY.md](SECURITY.md)) |
+| v0.3.3 | Secret build `netrc` selalu tersedia: tanpa file `BUILD_NETRC`, doa membuat netrc sementara (0600) dari GITHUB_USER/GITHUB_TOKEN, padanan langkah pipeline Tekton; Dockerfile Go dengan `RUN --mount=type=secret,id=netrc` tidak gagal lagi di worker cluster |
 | v0.3.2 | Build ref tag `v*` otomatis mengirim `--build-arg IMAGE_TAG=<tag>` (padanan file `.ref` Tekton), sehingga Dockerfile yang memilih konfigurasi per tag tidak gagal; nilai dari user tetap menang |
 | v0.3.1 | Path temuan Semgrep/Trivy relatif terhadap root repo (laporan antar-run bisa dibandingkan) |
 | v0.3.0 | DevSecOpsWorkflow (`doa scan`, `build --scan`, `/v1/scans`, worker `--role scan`): [PRD-devsecops.md](PRD-devsecops.md) |

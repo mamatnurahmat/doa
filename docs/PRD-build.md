@@ -406,7 +406,7 @@ detik). Contoh nilai `step` yang terbaca: `[builder 8/8] RUN krakend check -c /t
   --memory 4g --cpu-period 100000 --cpu-quota 200000   ← BUILD_MEMORY / BUILD_CPU_PERIOD / BUILD_CPU_QUOTA
   --platform linux/amd64                 ← --platform atau BUILD_PLATFORM
   --secret id=GIT_AUTH_TOKEN,env=GIT_AUTH_TOKEN         ← hanya GIT_CONTEXT=https
-  --secret id=netrc,src=~/.netrc         ← BUILD_NETRC bila file ada
+  --secret id=netrc,src=~/.netrc         ← BUILD_NETRC bila file ada; selain itu netrc sementara (0600) dari GITHUB_USER/GITHUB_TOKEN
   --secret id=github_user,env=GITHUB_USER
   --secret id=github_token,env=GITHUB_TOKEN
   --build-arg BRANCH=develop             ← aturan BRANCH (bisa di-override --build-arg BRANCH=…)

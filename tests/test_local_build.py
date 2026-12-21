@@ -162,3 +162,51 @@ def test_token_found_in_pushed_image_fails_as_secret_leak(tmp_path, monkeypatch)
     with pytest.raises(ApplicationError) as ei:
         _run_local(tmp_path, monkeypatch, inspect_out=leak)
     assert ei.value.type == "SecretLeak" and "ghp_test_token_value" not in ei.value.message
+
+
+def test_build_without_user_netrc_mounts_temp_netrc_then_removes_it(tmp_path, monkeypatch):
+    """Worker di cluster tidak punya ~/.netrc: doa membuat netrc sementara (0600) untuk secret `netrc`."""
+    bindir, record = _fake_bin(tmp_path)
+    seen = tmp_path / "netrc.seen"
+    (bindir / "docker-buildx").write_text(
+        "#!/bin/sh\n"
+        f'echo "$DOCKER_HOST|$*" >> {record}\n'
+        'case "$1" in\n'
+        "  inspect) exit 1 ;;\n"
+        "  create) exit 0 ;;\n"
+        "  build) for a; do case \"$a\" in id=netrc,src=*) p=\"${a#id=netrc,src=}\";\n"
+        f"           echo \"$p\" > {seen}; ls -l \"$p\" | cut -c1-10 >> {seen}; cat \"$p\" >> {seen} ;; esac; done\n"
+        "         echo '#2 DONE 0.1s'; exit 0 ;;\n"
+        "  imagetools) echo '{}'; exit 0 ;;\n"
+        "esac\nexit 0\n")
+    monkeypatch.setenv("PATH", f"{bindir}{os.pathsep}{os.environ.get('PATH', '')}")
+    monkeypatch.delenv("DOCKER_HOST", raising=False)
+    _base_overrides(tmp_path, f"BUILDX_BIN={bindir / 'docker-buildx'}")
+    out = asyncio.run(ActivityEnvironment().run(local_build, _spec()))
+    path, mode, content = seen.read_text().splitlines()
+    assert mode == "-rw-------"
+    assert content == "machine github.com login bot password ghp_test_token_value_000000"
+    assert not os.path.exists(path)                       # ikut terhapus bersama folder sementara
+    build_call = [c for c in record.read_text().splitlines() if "|build " in c][0]
+    assert f"id=netrc,src={path}" in build_call and "ghp_test_token_value" not in build_call
+    assert "ghp_test_token_value" not in open(out.log_path, encoding="utf-8").read()
+
+
+def test_user_netrc_file_wins_over_temp(tmp_path):
+    user_netrc = tmp_path / "netrc"
+    user_netrc.write_text("machine github.com login x password y\n")
+    _base_overrides(tmp_path, f"BUILD_NETRC={user_netrc}")
+    argv = build_argv(_spec(), config.settings(), netrc=str(tmp_path / "tmp-netrc"))
+    assert f"id=netrc,src={user_netrc}" in argv and "tmp-netrc" not in " ".join(argv)
+
+
+def test_temp_folder_removed_when_build_rejected_early(tmp_path, monkeypatch):
+    import tempfile
+    tdir = tmp_path / "t"
+    tdir.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(tdir))
+    _base_overrides(tmp_path)
+    spec = BuildSpec(source=_src(), platform="", build_args=["GITHUB_TOKEN=x"])
+    with pytest.raises(ApplicationError):
+        asyncio.run(ActivityEnvironment().run(local_build, spec))
+    assert list(tdir.iterdir()) == []

@@ -34,7 +34,7 @@ flowchart LR
 | Lapisan | Rincian |
 |---|---|
 | Validasi request | Build-arg dengan nama mirip kredensial ditolak di CLI (sebelum dikirim ke API) dan di `doa api` (HTTP 400). |
-| Argumen buildx | Hanya `BRANCH`, `PORT`, `PORT2`, `PROJECT`, `IMAGE_TAG` (ref tag `v*`) dan build-arg tambahan yang lolos validasi. Kredensial lewat `--secret id=github_user`, `id=github_token`, `id=GIT_AUTH_TOKEN` (git context), dan `id=netrc` (bila `BUILD_NETRC` diisi). `--provenance=mode=min` dipasang eksplisit. |
+| Argumen buildx | Hanya `BRANCH`, `PORT`, `PORT2`, `PROJECT`, `IMAGE_TAG` (ref tag `v*`) dan build-arg tambahan yang lolos validasi. Kredensial lewat `--secret id=github_user`, `id=github_token`, `id=GIT_AUTH_TOKEN` (git context), dan `id=netrc` (file `BUILD_NETRC` bila ada; selain itu netrc sementara mode 0600 dari GITHUB_USER/GITHUB_TOKEN di folder sementara build, ditulis di dalam blok yang selalu menghapusnya, tidak pernah masuk argv/log). `--provenance=mode=min` dipasang eksplisit. |
 | Pre-flight Dockerfile | Dockerfile pada commit yang di-build dibaca lewat GitHub API. Bila ARG kredensial dirujuk (`$X` / `${X}`) dan tidak ada `--mount=type=secret`, build gagal `UnsafeDockerfile` sebelum login dan sebelum memakai menit build. ARG kredensial yang tidak dipakai, atau yang berdampingan dengan secret mount, hanya diberi peringatan di log. |
 | Pemeriksaan setelah push | `buildx imagetools inspect` membaca history dan provenance image yang baru di-push. Bila nilai token atau build-arg kredensial ditemukan, build gagal `SecretLeak`. Nilai token tidak pernah dicetak. |
 | Hasil build | `result.build.security` berisi `dockerfile`, `provenance`, `credential_build_args`, `secret_values_found`, `scan`. |

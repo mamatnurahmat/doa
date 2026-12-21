@@ -27,7 +27,7 @@ _ARG_RE = re.compile(r"^\s*ARG\s+(.+)$", re.IGNORECASE)
 
 MIGRATION_HINT = """\
 Mode aman: doa tidak mengirim kredensial sebagai build-arg (nilainya tersimpan di registry).
-Kredensial tersedia sebagai BuildKit secret: github_user, github_token (juga netrc bila BUILD_NETRC diisi).
+Kredensial tersedia sebagai BuildKit secret: github_user, github_token, dan netrc.
 Ganti pola ARG di Dockerfile, contoh:
 
   # hapus:  ARG GITHUB_USER / ARG GITHUB_TOKEN
