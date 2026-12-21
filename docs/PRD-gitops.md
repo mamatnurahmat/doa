@@ -1,7 +1,9 @@
 # PRD — doa gitops (update tag image di repo GitOps)
 
-Status: **F1 (0.4.0–0.4.1): read-only** — `doa gitops resolve` dan `doa gitops deploy --dry-run`. Penulisan ke repo
-GitOps (push/PR) adalah F2 dan belum aktif; doa **tidak pernah me-merge PR**.
+Status:
+- **F1 (0.4.0–0.4.1): read-only** — `doa gitops resolve` dan `doa gitops deploy --dry-run`.
+- **F2 (0.5.0): `GitopsWorkflow`** — push langsung atau branch + PR, `doa build --deploy`. Terkunci flag
+  `GITOPS_WRITE` (default `false`). doa **tidak pernah me-merge PR** (tidak ada kode merge sama sekali).
 
 ## 1. Latar belakang
 
@@ -74,6 +76,8 @@ Status masalah (`no-route`, `dead-repo`, `not-found`, `no-match`, `image-missing
 ```bash
 doa gitops resolve REPO REF [--json]                       # repo GitOps, branch, file, mode PR/push
 doa gitops deploy REPO REF --dry-run [--tag T] [--allow-downgrade] [--json]
+doa gitops deploy REPO REF [--tag T] [--allow-downgrade] [--follow]   # F2: GitopsWorkflow (GITOPS_WRITE=true)
+doa build REPO REF --deploy [--follow]                                 # F2: build lalu update GitOps (child async)
 ```
 
 API (token Bearer doa, sama dengan `/v1/builds`):
@@ -81,7 +85,10 @@ API (token Bearer doa, sama dengan `/v1/builds`):
 | Method | Path | Keterangan |
 |---|---|---|
 | `GET` | `/v1/gitops/routes?repo=&ref=` | hasil resolve + status cache mapping |
-| `POST` | `/v1/gitops` `{repo, ref, tag?, dry_run: true, allow_downgrade?}` | rencana + diff; tanpa `dry_run: true` → 501 (F1) |
+| `POST` | `/v1/gitops` `{repo, ref, tag?, dry_run: true, allow_downgrade?}` | 200 rencana + diff |
+| `POST` | `/v1/gitops` `{repo, ref, tag?, allow_downgrade?}` | 202 `GitopsWorkflow`; 403 bila `GITOPS_WRITE` server bukan true |
+| `GET` | `/v1/gitops/<workflow_id>` | status, progress, hasil (`gitops-…`) |
+| `POST` | `/v1/builds` `{…, deploy: true}` | build lalu `GitopsWorkflow` child; 403 bila `GITOPS_WRITE` bukan true |
 
 ## 5. Hasil uji F1 (data nyata, read-only)
 
@@ -97,10 +104,51 @@ API (token Bearer doa, sama dengan `/v1/builds`):
 Temuan data: 18 repo punya dua target untuk kunci `vX.Y.Z` (keduanya `repo_matched=true`); kedua alat memilih
 target yang sama, target kedua tidak pernah diperbarui — rapikan baris yang sudah tidak dipakai.
 
-## 6. Fase berikutnya
+## 6. F2 — GitopsWorkflow (0.5.0)
 
-1. **F2**: `GitopsWorkflow` (activity: resolve → read → check image → commit lewat GitHub Contents API dengan cek
-   `sha` → push langsung atau branch + PR, dedupe) + `doa gitops deploy` tanpa `--dry-run` + `doa build --deploy`
-   (child workflow setelah `verify_image`). Tidak pernah merge. Kredensial tulis sebaiknya akun bot.
+```mermaid
+sequenceDiagram
+  participant C as CLI / API / BuildWorkflow
+  participant T as Temporal
+  participant W as worker (queue build)
+  participant G as GitHub (repo GitOps)
+  C->>T: start GitopsWorkflow (id gitops-<repo>-<tag>)
+  T->>W: activity gitops_update
+  W->>G: GET manifest (isi + blob sha), PR open
+  W->>W: rencana: no-change / pr-exists / masalah → selesai tanpa tulis
+  alt mode direct (bukan main/master)
+    W->>G: PUT contents (branch, sha lama)
+  else mode pr
+    W->>G: POST git/refs gitops/update-<image>-<tag>-<infra>-<hex>
+    W->>G: PUT contents di branch itu
+    W->>G: POST pulls (base = branch tujuan)
+  end
+  W-->>T: pushed / pr-created (+ link)
+```
+
+| Aspek | Perilaku |
+|---|---|
+| Gerbang | `GITOPS_WRITE=true` wajib di worker (yang memegang token) **dan** di API (403 sebelum workflow dimulai). Default mati |
+| Kredensial | `GITOPS_TOKEN` (akun bot, butuh contents + pull requests write); kosong = `GITHUB_TOKEN`. Committer `GITOPS_GIT_NAME`/`GITOPS_GIT_EMAIL` |
+| Idempoten | Setiap percobaan membaca ulang isi terbaru. Percobaan ulang setelah tulis berhasil menemukan `no-change`/`pr-exists` |
+| Konkurensi | Workflow id `gitops-<repo>-<tag>` (permintaan sama menempel ke run yang berjalan); update memakai blob sha → file berubah di antara baca & tulis = 409 → diulang dari baca |
+| Retry | 4× jeda 10 dtk untuk 409/5xx/jaringan; gagal permanen untuk `GITOPS_WRITE` mati, input salah, 401/403/404/422 GitHub |
+| Ditolak | status masalah (`downgrade`, `image-missing`, `no-route`, …) → workflow FAILED `GitopsRejected`, tanpa tulis |
+| PR | branch `gitops/update-<image>-<tag>-<infra>-<hex>` (dikenali dedupe layanan lama dan doa); body memuat sumber, tag sebelumnya, diff, "tidak di-merge otomatis". Gagal setelah branch dibuat → branch milik doa itu dihapus |
+| Pertahanan berlapis | mode direct ke main/master ditolak walau mapping menyatakan direct; hanya baris `image:`/`newTag` image yang cocok yang berubah |
+| `build --deploy` | child async setelah `verify_image` (atau `skipped-exists`); gagal memicu tidak menggagalkan build; `doa follow` ikut mengikuti child |
+
+### Hasil uji F2
+
+| Uji | Hasil |
+|---|---|
+| Unit (`pytest`, GitHub palsu) | push direct hanya mengubah tag image (sidecar utuh, committer & blob sha benar); mode PR membuat branch + PR, base tidak disentuh, tanpa panggilan merge; `no-change`/`downgrade`/`no-route` tanpa tulis; blob basi → 409; gagal setelah branch dibuat → branch dihapus; gerbang API 403/202; total 87 tes |
+| E2E Temporal sungguhan (worker uji di queue terpisah; harness memblokir semua panggilan GitHub selain GET) | `downgrade` → FAILED `GitopsRejected` · tag yang sudah terpasang → COMPLETED `no-change` · `--allow-downgrade` mode PR → sampai ke tulis pertama (`POST git/refs` repo GitOps yang benar), diblokir, 4 percobaan · `build --deploy` → `skipped-exists` → child `gitops-…` → `no-change`, `follow` mengikuti child |
+| Bukti tanpa tulis | branch & commit repo GitOps diperiksa setelah uji: tidak ada yang dibuat doa |
+
+## 7. Fase berikutnya
+
+1. **Aktivasi F2**: tentukan akun bot untuk `GITOPS_TOKEN`, deploy dengan `GITOPS_WRITE=true`, uji pertama di
+   branch non-produksi (mode direct develop) lalu satu PR produksi yang di-review tim.
 2. **F3**: step CI pemanggil layanan lama dialihkan ke `POST /v1/gitops` di belakang flag; layanan lama tetap
    melayani UI (PR open, lockdown, manual PR) sampai dipindah terpisah.

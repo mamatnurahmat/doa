@@ -97,6 +97,11 @@ KEYS: list[Key] = [
     Key("GITOPS_MAP_TTL", "60", "gitops", "detik cache mapping di memori"),
     Key("GITOPS_ORG", "", "gitops", "org repo GitOps (kosong = GITHUB_ORG)"),
     Key("GITOPS_DEAD_REPOS", "", "gitops", "repo GitOps yang tidak boleh dipakai lagi, pisahkan koma"),
+    Key("GITOPS_WRITE", "false", "gitops", "true = izinkan push/PR ke repo GitOps (worker & API); default mati"),
+    Key("GITOPS_TOKEN", "", "gitops", "token tulis repo GitOps (kosong = GITHUB_TOKEN); sebaiknya akun bot",
+        secret=True),
+    Key("GITOPS_GIT_NAME", "doa-gitops", "gitops", "nama committer commit GitOps"),
+    Key("GITOPS_GIT_EMAIL", "doa-gitops@users.noreply.github.com", "gitops", "email committer commit GitOps"),
 ]
 CLIENT_REQUIRED = ("DOA_API_URL", "DOA_API_TOKEN")
 KEY_NAMES = [k.name for k in KEYS]
@@ -218,6 +223,9 @@ class Settings:
     gitops_map_ttl: float = 60.0
     gitops_org: str = ""
     gitops_dead_repos: tuple[str, ...] = ()
+    gitops_write: bool = False
+    gitops_git_name: str = "doa-gitops"
+    gitops_git_email: str = "doa-gitops@users.noreply.github.com"
 
 
 # Lokasi plugin buildx bawaan Docker Desktop / Docker Engine per OS (dicari setelah PATH).
@@ -291,6 +299,9 @@ def settings() -> Settings:
         gitops_map_ttl=float(v["GITOPS_MAP_TTL"] or 60),
         gitops_org=v["GITOPS_ORG"].strip() or v["GITHUB_ORG"].strip(),
         gitops_dead_repos=tuple(r.strip() for r in v["GITOPS_DEAD_REPOS"].split(",") if r.strip()),
+        gitops_write=v["GITOPS_WRITE"].strip().lower() in ("1", "true", "yes", "on"),
+        gitops_git_name=v["GITOPS_GIT_NAME"].strip() or "doa-gitops",
+        gitops_git_email=v["GITOPS_GIT_EMAIL"].strip() or "doa-gitops@users.noreply.github.com",
     )
 
 

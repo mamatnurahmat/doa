@@ -54,7 +54,8 @@ class ApiClient:
         return self.call("POST", "/v1/builds", payload)
 
     def status(self, workflow_id: str) -> dict:
-        kind = "scans" if workflow_id.startswith("scan-") else "builds"
+        kind = ("scans" if workflow_id.startswith("scan-") else
+                "gitops" if workflow_id.startswith("gitops-") else "builds")
         return self.call("GET", f"/v1/{kind}/{urllib.parse.quote(workflow_id, safe='')}")
 
     def start_scan(self, payload: dict) -> dict:
@@ -68,6 +69,11 @@ class ApiClient:
 
     def gitops_route(self, repo: str, ref: str) -> dict:
         return self.call("GET", "/v1/gitops/routes", query={"repo": repo, "ref": ref})
+
+    def gitops_start(self, repo: str, ref: str, tag: str = "", allow_downgrade: bool = False,
+                     requested_by: str = "") -> dict:
+        return self.call("POST", "/v1/gitops", {"repo": repo, "ref": ref, "tag": tag, "dry_run": False,
+                                                "allow_downgrade": allow_downgrade, "requested_by": requested_by})
 
     def gitops_plan(self, repo: str, ref: str, tag: str = "", allow_downgrade: bool = False) -> dict:
         return self.call("POST", "/v1/gitops", {"repo": repo, "ref": ref, "tag": tag, "dry_run": True,

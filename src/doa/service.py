@@ -10,7 +10,7 @@ import re
 from datetime import datetime, timedelta, timezone
 
 from .config import settings, values
-from .models import SCANNERS, BuildRequest, ScanRequest
+from .models import SCANNERS, BuildRequest, GitopsRequest, ScanRequest
 from .safety import credential_build_args
 
 REPO_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}(/[A-Za-z0-9][A-Za-z0-9._-]{0,99})?$")
@@ -19,6 +19,7 @@ BUILD_ARG_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,63}=[^\r\n]{0,500}$")
 PLATFORM_RE = re.compile(r"^[a-z0-9]+/[a-z0-9]+(/[a-z0-9]+)?(,[a-z0-9]+/[a-z0-9]+(/[a-z0-9]+)?){0,3}$")
 WORKFLOW_ID_RE = re.compile(r"^build-[A-Za-z0-9._-]{1,200}$")
 SCAN_ID_RE = re.compile(r"^scan-[A-Za-z0-9._-]{1,200}$")
+GITOPS_ID_RE = re.compile(r"^gitops-[A-Za-z0-9._-]{1,200}$")
 FAIL_ON = ("", "CRITICAL", "HIGH")
 MODES = ("cloud", "local")
 
@@ -134,6 +135,38 @@ async def start_scan(client, req: ScanRequest) -> dict:
             "fail_on": req.fail_on, "skip": t.skip, "requested_by": req.requested_by}
 
 
+async def start_gitops(client, req: GitopsRequest) -> dict:
+    """Mulai GitopsWorkflow (async) di queue build (worker memegang kredensial GitHub & registry).
+    Update yang sama (repo + tag) sedang berjalan → kembalikan run itu."""
+    from temporalio.common import WorkflowIDConflictPolicy, WorkflowIDReusePolicy
+    from temporalio.exceptions import WorkflowAlreadyStartedError
+
+    from . import gitops
+    from .activities import resolve_source_sync
+    from .workflows import GitopsWorkflow
+
+    s = settings()
+    gitops.validate(req.repo, req.ref, req.tag)
+    src = await asyncio.to_thread(resolve_source_sync, BuildRequest(repo=req.repo, ref=req.ref))
+    tag = req.tag or src.ref_id
+    image = f"{src.image.rsplit(':', 1)[0]}:{tag}"
+    wf_id = f"gitops-{src.repo}-{tag}"
+    try:
+        h = await client.start_workflow(
+            GitopsWorkflow.run, req, id=wf_id, task_queue=s.task_queue,
+            id_conflict_policy=WorkflowIDConflictPolicy.FAIL,
+            id_reuse_policy=WorkflowIDReusePolicy.ALLOW_DUPLICATE,
+            memo={"repo": src.full_repo, "ref": src.ref, "sha": src.sha, "image": image, "kind": "gitops",
+                  "requested_by": req.requested_by})
+        started = True
+    except WorkflowAlreadyStartedError:
+        h = client.get_workflow_handle(wf_id)
+        started = False
+    desc = await h.describe()
+    return {"workflow_id": wf_id, "run_id": desc.run_id, "started": started, "image": image,
+            "repo": src.full_repo, "ref": src.ref, "sha": src.sha, "requested_by": req.requested_by}
+
+
 async def _progress(h) -> dict | None:
     try:
         return await h.query("progress")              # BuildWorkflow dan DevSecOpsWorkflow
@@ -154,9 +187,10 @@ async def build_status(client, workflow_id: str) -> dict:
     """Status run terakhir: progress, heartbeat (tail log), lalu hasil atau error bila sudah selesai."""
     from temporalio.client import WorkflowExecutionStatus, WorkflowFailureError
 
-    from .workflows import BuildWorkflow, DevSecOpsWorkflow
+    from .workflows import BuildWorkflow, DevSecOpsWorkflow, GitopsWorkflow
 
-    wf_cls = DevSecOpsWorkflow if workflow_id.startswith("scan-") else BuildWorkflow
+    wf_cls = (DevSecOpsWorkflow if workflow_id.startswith("scan-") else
+              GitopsWorkflow if workflow_id.startswith("gitops-") else BuildWorkflow)
     h = client.get_workflow_handle(workflow_id)
     desc = await h.describe()
     out = {"workflow_id": desc.id, "run_id": desc.run_id, "status": desc.status.name,

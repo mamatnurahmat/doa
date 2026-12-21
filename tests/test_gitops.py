@@ -206,8 +206,8 @@ def test_api_gitops_routes_and_dry_run_only():
     assert app.handle("GET", "/v1/gitops/routes", {"repo": ["svc-api"], "ref": ["v1.0.0"]}, b"", "")[0] == 401
     code, body = app.handle("GET", "/v1/gitops/routes", {"repo": ["svc-api"], "ref": ["v1.0.0"]}, b"", auth)
     assert code == 200 and calls[-1] == ("route", "svc-api", "v1.0.0")
-    code, _ = app.handle("POST", "/v1/gitops", {}, json.dumps({"repo": "svc-api", "ref": "v1.0.0"}).encode(), auth)
-    assert code == 501
+    code, body = app.handle("POST", "/v1/gitops", {}, json.dumps({"repo": "svc-api", "ref": "v1.0.0"}).encode(), auth)
+    assert code == 403 and "GITOPS_WRITE" in body["error"]          # default: penulisan mati
     code, body = app.handle("POST", "/v1/gitops", {},
                             json.dumps({"repo": "svc-api", "ref": "v1.0.0", "dry_run": True}).encode(), auth)
     assert code == 200 and body["status"] == "would-pr" and calls[-1] == ("plan", "svc-api", "v1.0.0", "", False)
@@ -237,3 +237,179 @@ def test_plan_without_registry_credentials():
                     read=lambda *a: DEPLOY, hub=hub, open_pr=lambda *a: None)
     assert p.status == "would-pr" and p.image_ready is None
     assert p.warnings == ["image tidak dicek: kredensial registry tidak tersedia di server ini"]
+
+
+# ───────────────────────── F2: penulisan ─────────────────────────
+class FakeGitHub:
+    """GitHub REST palsu: menyimpan file per (repo, branch), menolak update dengan blob sha basi (409)."""
+
+    def __init__(self, files: dict, pulls: list | None = None, fail_put: bool = False):
+        self.files = dict(files)              # (full, branch, path) -> content
+        self.refs = {("acme-org/gitops-a", "main"): "base000", ("acme-org/gitops-a", "develop"): "dev000"}
+        self.pulls = pulls or []
+        self.calls: list[tuple] = []
+        self.fail_put = fail_put
+
+    @staticmethod
+    def blob(content: str) -> str:
+        return f"blob-{abs(hash(content)) % 10**8}"
+
+    def __call__(self, method, path, data=None):
+        import base64
+        import urllib.parse
+
+        self.calls.append((method, path.split("?")[0], data))
+        parts = path.split("?")[0].split("/")
+        full = f"{parts[2]}/{parts[3]}"
+        if method == "GET" and parts[4] == "contents":
+            fp = urllib.parse.unquote("/".join(parts[5:]))
+            br = urllib.parse.unquote(path.split("ref=")[1])
+            c = self.files.get((full, br, fp))
+            if c is None:
+                raise gitops.remote.HttpError(404, "Not Found")
+            return {"type": "file", "encoding": "base64", "sha": self.blob(c),
+                    "content": base64.b64encode(c.encode()).decode()}
+        if method == "GET" and parts[4] == "git":
+            return {"object": {"sha": self.refs[(full, urllib.parse.unquote(parts[-1]))]}}
+        if method == "POST" and parts[4] == "git":
+            br = data["ref"].removeprefix("refs/heads/")
+            self.refs[(full, br)] = data["sha"]
+            for (f, b, p), c in list(self.files.items()):
+                if f == full and self.refs.get((f, b)) == data["sha"] and b != br:
+                    self.files[(full, br, p)] = c
+            return {"ref": data["ref"]}
+        if method == "PUT":
+            if self.fail_put:
+                raise gitops.remote.HttpError(500, "boom")
+            fp = urllib.parse.unquote("/".join(parts[5:]))
+            cur = self.files.get((full, data["branch"], fp))
+            if cur is not None and self.blob(cur) != data["sha"]:
+                raise gitops.remote.HttpError(409, "sha mismatch")
+            self.files[(full, data["branch"], fp)] = base64.b64decode(data["content"]).decode()
+            return {"commit": {"sha": "c0ffee1", "html_url": f"https://github.com/{full}/commit/c0ffee1"}}
+        if method == "POST" and parts[4] == "pulls":
+            pr = {"number": 42, "html_url": f"https://github.com/{full}/pull/42", "title": data["title"], **data}
+            self.pulls.append(pr)
+            return pr
+        if method == "DELETE":
+            return None
+        raise AssertionError(f"panggilan tak terduga {method} {path}")
+
+
+def _exec(fake, ref, image, **kw):
+    s = _settings(GITOPS_WRITE="true", GITOPS_GIT_NAME="bot", GITOPS_GIT_EMAIL="bot@example.invalid")
+    return gitops.execute(s, "svc-api", ref, image, sha="abcdef1234", store=_store(), gh=fake,
+                          hub=lambda _i: {}, open_pr=lambda *a: None, branch_token="beef", requested_by="alice",
+                          **kw)
+
+
+def test_execute_refuses_when_write_disabled():
+    with pytest.raises(gitops.GitopsWriteDisabled):
+        gitops.execute(_settings(), "svc-api", "develop", "acme/svc-api:abc1234", store=_store(),
+                       gh=lambda *a: pytest.fail("tidak boleh memanggil GitHub"))
+
+
+def test_execute_direct_push_updates_only_image_tag():
+    path = "cce/develop-a/svc-api_deployment.yaml"
+    fake = FakeGitHub({("acme-org/gitops-a", "develop", path): DEPLOY})
+    out = _exec(fake, "develop", "acme/svc-api:abc1234")
+    assert out["status"] == "pushed" and out["commit"] == "c0ffee1"
+    new = fake.files[("acme-org/gitops-a", "develop", path)]
+    assert "image: acme/svc-api:abc1234" in new and "acme/svc-api-proxy:v9.9.9" in new
+    put = [c for c in fake.calls if c[0] == "PUT"][0][2]
+    assert put["branch"] == "develop" and put["committer"] == {"name": "bot", "email": "bot@example.invalid"}
+    assert put["sha"] == FakeGitHub.blob(DEPLOY) and "alice" in put["message"]
+    assert not any(c[0] == "POST" for c in fake.calls)                   # mode direct: tanpa branch/PR
+
+
+def test_execute_pr_mode_creates_branch_and_pr_never_merges():
+    path = "cce/production-a/svc-api_deployment.yaml"
+    fake = FakeGitHub({("acme-org/gitops-a", "main", path): DEPLOY})
+    out = _exec(fake, "v1.3.0", "acme/svc-api:v1.3.0")
+    assert out["status"] == "pr-created" and out["pr"]["number"] == 42
+    assert out["branch"] == "gitops/update-svc-api-v1.3.0-cce-beef"
+    assert gitops.pr_head_re("acme/svc-api", "v1.3.0").search(out["branch"])     # dedupe lintas alat
+    assert fake.files[("acme-org/gitops-a", "main", path)] == DEPLOY        # main tidak disentuh
+    assert "acme/svc-api:v1.3.0" in fake.files[("acme-org/gitops-a", out["branch"], path)]
+    pr = fake.pulls[0]
+    assert pr["base"] == "main" and pr["head"] == out["branch"] and "Tidak di-merge otomatis" in pr["body"]
+    assert not any("merge" in c[1] for c in fake.calls)
+
+
+def test_execute_no_write_for_noop_or_problem_statuses():
+    path = "cce/production-a/svc-api_deployment.yaml"
+    fake = FakeGitHub({("acme-org/gitops-a", "main", path): DEPLOY})
+    assert _exec(fake, "v1.2.3", "acme/svc-api:v1.2.3")["status"] == "no-change"
+    assert _exec(fake, "v1.0.0", "acme/svc-api:v1.0.0")["status"] == "downgrade"
+    assert _exec(fake, "main", "acme/svc-api:abc1234")["status"] == "no-route"
+    assert all(c[0] == "GET" for c in fake.calls)
+
+
+def test_execute_stale_blob_conflict_and_cleanup():
+    path = "cce/develop-a/svc-api_deployment.yaml"
+    fake = FakeGitHub({("acme-org/gitops-a", "develop", path): DEPLOY})
+    real = fake.__call__
+
+    def racing(method, p, data=None):                  # file berubah di antara baca & tulis
+        if method == "PUT":
+            fake.files[("acme-org/gitops-a", "develop", path)] = DEPLOY + "# diubah orang lain\n"
+        return real(method, p, data)
+    with pytest.raises(gitops.remote.HttpError) as e:
+        _exec(racing, "develop", "acme/svc-api:abc1234")
+    assert e.value.status == 409
+
+    path = "cce/production-a/svc-api_deployment.yaml"
+    fake = FakeGitHub({("acme-org/gitops-a", "main", path): DEPLOY}, fail_put=True)
+    with pytest.raises(gitops.remote.HttpError):
+        _exec(fake, "v1.3.0", "acme/svc-api:v1.3.0")
+    assert fake.calls[-1][0] == "DELETE" and fake.calls[-1][1].endswith("gitops/update-svc-api-v1.3.0-cce-beef")
+
+
+def test_api_gitops_write_gate_and_status():
+    calls = []
+
+    async def start(req):
+        calls.append(("start", req.repo, req.ref, req.tag, req.allow_downgrade, req.requested_by))
+        return {"workflow_id": "gitops-svc-api-v1.3.0"}
+
+    async def status(wf):
+        calls.append(("status", wf))
+        return {"workflow_id": wf}
+
+    async def build(req):
+        calls.append(("build", req.deploy))
+        return {}
+
+    async def nop(*_a):
+        return {}
+
+    def app(write):
+        return App(Ops(build, status, nop, nop, gitops_route=nop, gitops_plan=nop, start_gitops=start),
+                   asyncio.run, parse_tokens(f"alice:{TOKEN}"), ("cloud",), "acme-org", "linux/amd64",
+                   gitops_write=write)
+    auth = f"Bearer {TOKEN}"
+    body = json.dumps({"repo": "svc-api", "ref": "v1.3.0", "allow_downgrade": True}).encode()
+    assert app(False).handle("POST", "/v1/gitops", {}, body, auth)[0] == 403
+    code, out = app(True).handle("POST", "/v1/gitops", {}, body, auth)
+    assert code == 202 and calls[-1] == ("start", "svc-api", "v1.3.0", "", True, "alice")
+    assert app(True).handle("GET", "/v1/gitops/gitops-svc-api-v1.3.0", {}, b"", auth)[0] == 200
+    assert app(True).handle("GET", "/v1/gitops/build-x", {}, b"", auth)[0] == 400
+    deploy = json.dumps({"repo": "svc-api", "ref": "develop", "deploy": True}).encode()
+    assert app(False).handle("POST", "/v1/builds", {}, deploy, auth)[0] == 403
+    assert app(True).handle("POST", "/v1/builds", {}, deploy, auth)[0] == 202 and calls[-1] == ("build", True)
+
+
+def test_pr_branch_and_infra_slug():
+    assert gitops.infra_slug("k8s/production-a/x.yaml") == "k8s"
+    assert gitops.infra_slug("x.yaml") == "gitops"
+    assert gitops.pr_branch("acme/svc-api", "v2.5.4", "cce/a/x.yaml", "0a0b") == "gitops/update-svc-api-v2.5.4-cce-0a0b"
+
+
+def test_execute_never_pushes_directly_to_main_even_if_mapping_says_direct():
+    rows = [dict(ROWS[3], dest_gitops_branch="main", update_mode="direct")]       # mapping salah: direct ke main
+    path = rows[0]["dest_yaml_path"]
+    fake = FakeGitHub({("acme-org/gitops-a", "main", path): DEPLOY})
+    s = _settings(GITOPS_WRITE="true")
+    out = gitops.execute(s, "svc-api", "v1.3.0-sls", "acme/svc-api:v1.3.0-sls", store=_store(rows), gh=fake,
+                         hub=lambda _i: {}, open_pr=lambda *a: None, branch_token="beef")
+    assert out["status"] == "pr-created" and fake.files[("acme-org/gitops-a", "main", path)] == DEPLOY

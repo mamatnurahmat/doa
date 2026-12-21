@@ -15,6 +15,7 @@ class BuildRequest:
     mode: str = "cloud"             # cloud (Docker Build Cloud, default) | local (build di mesin worker)
     scan: bool = False              # setelah build: jalankan DevSecOpsWorkflow (child, async)
     scan_queue: str = ""            # task queue worker scan (diisi service dari TEMPORAL_SCAN_QUEUE)
+    deploy: bool = False            # setelah build: update tag di repo GitOps (GitopsWorkflow child, async)
 
 
 @dataclass
@@ -79,6 +80,7 @@ class BuildResult:
     build: BuildOutput | None = None
     ref_moved: bool = False         # ref bergeser selama build (konteks build memakai ref, sama dengan bq)
     scan_workflow_id: str = ""      # DevSecOpsWorkflow yang dipicu (--scan); kosong bila tidak diminta
+    gitops_workflow_id: str = ""    # GitopsWorkflow yang dipicu (--deploy); kosong bila tidak diminta
 
 
 # ───────────────────────── DevSecOps ─────────────────────────
@@ -141,3 +143,34 @@ class PublishRequest:
     target: ScanTarget
     parts: list[ScanPart]
     workflow_id: str
+
+
+# ───────────────────────── GitOps ─────────────────────────
+@dataclass
+class GitopsRequest:
+    repo: str
+    ref: str
+    tag: str = ""                   # kosong = aturan tag `doa build` (v* apa adanya, branch → sha7)
+    allow_downgrade: bool = False
+    requested_by: str = ""
+    trigger: str = ""               # workflow id pemicu (mis. build --deploy)
+
+
+@dataclass
+class GitopsResult:
+    status: str                     # pushed | pr-created | pr-exists | no-change | (masalah: lihat gitops.PROBLEM)
+    repo: str
+    ref: str
+    image: str
+    sha: str = ""
+    message: str = ""
+    target: dict | None = None
+    current: list[str] = field(default_factory=list)
+    file_url: str = ""
+    diff: str = ""
+    warnings: list[str] = field(default_factory=list)
+    image_ready: bool | None = None
+    commit: str = ""                # sha commit yang dibuat doa
+    commit_url: str = ""
+    branch: str = ""                # branch PR yang dibuat doa
+    pr: dict | None = None          # {number, url, title} PR baru atau PR yang sudah ada

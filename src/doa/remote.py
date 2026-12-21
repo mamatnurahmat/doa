@@ -73,12 +73,19 @@ def full_repo(repo: str, org: str) -> str:
     return f"{org}/{repo}"
 
 
-def _gh(path: str, accept: str) -> bytes:
+def _gh(path: str, accept: str, *, token_key: str = "GITHUB_TOKEN", method: str | None = None,
+        data: dict | None = None) -> bytes:
     return _req("https://api.github.com" + path, headers={
-        "Authorization": f"Bearer {secret('GITHUB_TOKEN')}",
+        "Authorization": f"Bearer {secret(token_key)}",
         "Accept": accept,
         "X-GitHub-Api-Version": "2022-11-28",
-    })
+    }, method=method, data=data)
+
+
+def gh_json(method: str, path: str, data: dict | None = None, *, token_key: str = "GITHUB_TOKEN"):
+    """GitHub REST JSON (GET/POST/PUT/DELETE). Token dipilih lewat nama key, nilainya tidak pernah dicetak."""
+    raw = _gh(path, "application/vnd.github+json", token_key=token_key, method=method, data=data)
+    return json.loads(raw) if raw.strip() else None
 
 
 def gh_login() -> str:

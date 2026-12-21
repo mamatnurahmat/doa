@@ -2,13 +2,17 @@
 
 Endpoint (JSON):
   GET  /healthz                 tanpa token
-  POST /v1/builds               {repo, ref, rebuild?, platform?, build_args?, mode?, requested_by?} → 202
+  POST /v1/builds               {repo, ref, rebuild?, platform?, build_args?, mode?, scan?, deploy?, requested_by?} → 202
   GET  /v1/builds?limit=N       build terakhir (maks 50)
   GET  /v1/builds/<workflow_id> status, progress, tail log (heartbeat), hasil/error
   GET  /v1/quota?days=N         ringkasan pemakaian Docker Build Cloud (maks 30 hari)
   POST /v1/scans                {repo, ref, scanners?, fail_on?, force?, requested_by?} → 202 (DevSecOps)
   GET  /v1/scans?limit=N        scan terakhir (maks 50)
   GET  /v1/scans/<workflow_id>  status, progress, tail log, ringkasan temuan / error
+  GET  /v1/gitops/routes?repo=&ref=   lokasi manifest GitOps (mapping)
+  POST /v1/gitops               {repo, ref, tag?, allow_downgrade?, dry_run?} → 200 rencana (dry_run: true) atau
+                                202 GitopsWorkflow (push/PR; hanya bila GITOPS_WRITE=true, selain itu 403)
+  GET  /v1/gitops/<workflow_id> status update GitOps
 
 Auth: header `Authorization: Bearer <token>`; token diterima dari API_TOKENS (`nama:token,…`),
 nama dicatat sebagai `requested_by`. Hanya stdlib: ThreadingHTTPServer + satu event loop
@@ -31,8 +35,10 @@ from urllib.parse import parse_qs, urlsplit
 from . import __version__
 from .config import ConfigError
 from .gitops import GitopsRequestError
-from .models import SCANNERS, BuildRequest, ScanRequest
-from .service import SCAN_ID_RE, WORKFLOW_ID_RE, RequestError, validate, validate_scan
+from .models import SCANNERS, BuildRequest, GitopsRequest, ScanRequest
+from .service import GITOPS_ID_RE, SCAN_ID_RE, WORKFLOW_ID_RE, RequestError, validate, validate_scan
+
+WRITE_OFF = "penulisan GitOps dinonaktifkan di server ini (GITOPS_WRITE bukan true); pakai \"dry_run\": true"
 
 MAX_BODY = 16 * 1024
 MIN_TOKEN_LEN = 16
@@ -81,6 +87,7 @@ class Ops:
     list_scans: Callable[[int], Any] | None = None
     gitops_route: Callable[[str, str], Any] | None = None        # (repo, ref) → coroutine
     gitops_plan: Callable[[str, str, str, bool], Any] | None = None  # (repo, ref, tag, allow_downgrade) → coroutine
+    start_gitops: Callable[[GitopsRequest], Any] | None = None
 
 
 def _rpc_not_found(e: Exception) -> bool:
@@ -93,9 +100,10 @@ def _rpc_not_found(e: Exception) -> bool:
 
 class App:
     def __init__(self, ops: Ops, runner: Callable[[Any], Any], tokens: dict[str, str],
-                 allowed_modes: tuple[str, ...], org: str, default_platform: str) -> None:
+                 allowed_modes: tuple[str, ...], org: str, default_platform: str, gitops_write: bool = False) -> None:
         self.ops, self.run, self.tokens = ops, runner, tokens
         self.allowed_modes, self.org, self.default_platform = allowed_modes, org, default_platform
+        self.gitops_write = gitops_write
 
     def handle(self, method: str, path: str, query: dict, body: bytes, auth: str) -> tuple[int, Any]:
         if path == "/healthz" and method == "GET":
@@ -105,7 +113,10 @@ class App:
             return 401, {"error": "token tidak valid atau tidak ada (Authorization: Bearer <token>)"}
         try:
             if path == "/v1/builds" and method == "POST":
-                return 202, self.run(self.ops.start(self._request(body, who)))
+                req = self._request(body, who)
+                if req.deploy and not self.gitops_write:
+                    return 403, {"error": WRITE_OFF.split(";")[0] + ": build tanpa --deploy, atau aktifkan dulu"}
+                return 202, self.run(self.ops.start(req))
             if path == "/v1/builds" and method == "GET":
                 return 200, self.run(self.ops.list(_int(query, "limit", 10, 1, 50)))
             m = re.fullmatch(r"/v1/builds/([^/]+)", path)
@@ -128,10 +139,19 @@ class App:
                 return 200, self.run(self.ops.gitops_route(_str(query, "repo"), _str(query, "ref")))
             if path == "/v1/gitops" and method == "POST" and self.ops.gitops_plan:
                 d = self._body(body)
-                if d.get("dry_run") is not True:
-                    return 501, {"error": "update GitOps sungguhan belum aktif (fase berikutnya); kirim \"dry_run\": true"}
-                return 200, self.run(self.ops.gitops_plan(str(d.get("repo") or ""), str(d.get("ref") or ""),
-                                                          str(d.get("tag") or ""), d.get("allow_downgrade") is True))
+                repo, ref, tag = str(d.get("repo") or ""), str(d.get("ref") or ""), str(d.get("tag") or "")
+                downgrade = d.get("allow_downgrade") is True
+                if d.get("dry_run") is True:
+                    return 200, self.run(self.ops.gitops_plan(repo, ref, tag, downgrade))
+                if not self.gitops_write or not self.ops.start_gitops:
+                    return 403, {"error": WRITE_OFF}
+                return 202, self.run(self.ops.start_gitops(GitopsRequest(
+                    repo=repo, ref=ref, tag=tag, allow_downgrade=downgrade, requested_by=self._who(d, who))))
+            m = re.fullmatch(r"/v1/gitops/([^/]+)", path)
+            if m and method == "GET":
+                if not GITOPS_ID_RE.match(m.group(1)):
+                    return 400, {"error": "workflow id gitops tidak valid (gitops-…)"}
+                return 200, self.run(self.ops.status(m.group(1)))
             return 404, {"error": f"tidak ada endpoint {method} {path}"}
         except GitopsRequestError as e:
             return 400, {"error": str(e)}
@@ -182,7 +202,7 @@ class App:
         req = BuildRequest(repo=str(d.get("repo") or ""), ref=str(d.get("ref") or ""), rebuild=bool(d.get("rebuild")),
                            platform=str(d.get("platform") or self.default_platform), build_args=args,
                            requested_by=by, mode=str(d.get("mode") or self.allowed_modes[0]).lower(),
-                           scan=bool(d.get("scan")))
+                           scan=bool(d.get("scan")), deploy=bool(d.get("deploy")))
         validate(req, allowed_modes=self.allowed_modes, org=self.org)
         return req
 
@@ -257,12 +277,14 @@ def serve(listen: str) -> None:
               list=lambda n: service.list_builds(client, n), quota=lambda d: service.quota_report(client, d),
               start_scan=lambda r: service.start_scan(client, r), list_scans=lambda n: service.list_scans(client, n),
               gitops_route=lambda r, f: asyncio.to_thread(gitops.route, s, r, f),
-              gitops_plan=lambda r, f, t, dg: asyncio.to_thread(gitops.dry_run, s, r, f, t, dg))
-    app = App(ops, run, tokens, s.api_allowed_modes, s.github_org, s.platform)
+              gitops_plan=lambda r, f, t, dg: asyncio.to_thread(gitops.dry_run, s, r, f, t, dg),
+              start_gitops=lambda r: service.start_gitops(client, r))
+    app = App(ops, run, tokens, s.api_allowed_modes, s.github_org, s.platform, gitops_write=s.gitops_write)
     host, port = listen.rsplit(":", 1)
     httpd = ThreadingHTTPServer((host, int(port)), make_handler(app))
     httpd.daemon_threads = True
     print(f"🌐 doa api · listen {listen} · temporal {s.temporal_address} ns={s.temporal_namespace} "
-          f"queue={s.task_queue} scan={s.scan_queue} · token {len(tokens)} · mode {','.join(s.api_allowed_modes)}",
+          f"queue={s.task_queue} scan={s.scan_queue} · token {len(tokens)} · mode {','.join(s.api_allowed_modes)}"
+          f" · gitops write={'on' if s.gitops_write else 'off'}",
           flush=True)
     httpd.serve_forever()

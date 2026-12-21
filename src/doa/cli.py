@@ -215,7 +215,7 @@ async def cmd_build(a: argparse.Namespace) -> None:
         sys.exit(f"❌ BUILD_MODE tidak dikenal: {mode!r} (pakai cloud atau local)")
     req = BuildRequest(repo=a.repo, ref=a.ref, rebuild=a.rebuild, platform=a.platform or s.platform,
                        build_args=a.build_arg or [], requested_by=getpass.getuser(), mode=mode,
-                       scan=bool(a.scan))
+                       scan=bool(a.scan), deploy=bool(a.deploy))
     from .service import validate
 
     validate(req)                  # juga di mode klien: build-arg kredensial ditolak sebelum dikirim ke API
@@ -294,10 +294,16 @@ async def follow(wf_id: str, interval: float = 3.0, chain: bool = True) -> None:
     print(f"\n[{_ts()}] status workflow: {st['status']}")
     if st.get("result"):
         print(json.dumps(st["result"], indent=2, ensure_ascii=False))
-        nxt = st["result"].get("scan_workflow_id") if isinstance(st["result"], dict) else ""
-        if nxt and chain:
-            print(f"\n🔒 lanjut mengikuti DevSecOps scan: {nxt}")
-            await follow(nxt, interval)
+        res = st["result"] if isinstance(st["result"], dict) else {}
+        if res.get("pr", None) is not None or res.get("commit_url"):
+            link = (res.get("pr") or {}).get("url") or res.get("commit_url")
+            print(f"\n🔀 {res.get('status')}: {link}")
+        if chain:
+            for key, label in (("gitops_workflow_id", "🔀 lanjut mengikuti update GitOps"),
+                               ("scan_workflow_id", "🔒 lanjut mengikuti DevSecOps scan")):
+                if res.get(key):
+                    print(f"\n{label}: {res[key]}")
+                    await follow(res[key], interval, chain=False)
         return
     err = st.get("error") or {"message": f"workflow {st['status']}", "type": None}
     print(f"❌ {err['message']}")
@@ -419,7 +425,23 @@ async def cmd_gitops(a: argparse.Namespace) -> None:
         _print_target(r["target"])
         return
     if not a.dry_run:
-        raise ConfigError("update GitOps sungguhan belum aktif (fase berikutnya): pakai `--dry-run`")
+        from .models import GitopsRequest
+
+        req = GitopsRequest(repo=a.repo, ref=a.ref, tag=a.tag or "", allow_downgrade=a.allow_downgrade,
+                            requested_by=getpass.getuser())
+        if api:
+            info = await asyncio.to_thread(api.gitops_start, req.repo, req.ref, req.tag, req.allow_downgrade,
+                                           req.requested_by)
+        else:
+            from .service import start_gitops
+
+            info = await start_gitops(await connect(), req)
+        verb = "dimulai" if info["started"] else "sedang berjalan (tidak membuat update ganda)"
+        print(f"🔀 Update GitOps {verb}: {info['image']}  ({info['repo']}@{info['ref']} {info['sha'][:7]})")
+        print(f"   workflow_id = {info['workflow_id']}\n   ikuti       : doa follow {info['workflow_id']}")
+        if a.follow:
+            await follow(info["workflow_id"])
+        return
     p = (await asyncio.to_thread(api.gitops_plan, a.repo, a.ref, a.tag or "", a.allow_downgrade) if api
          else await asyncio.to_thread(gitops.dry_run, settings(), a.repo, a.ref, a.tag or "", a.allow_downgrade))
     if a.json:
@@ -461,7 +483,8 @@ async def cmd_worker(a: argparse.Namespace) -> None:
 
     from . import scan
     from .activities import ALL
-    from .workflows import BuildWorkflow, DevSecOpsWorkflow
+    from .gitops import gitops_update
+    from .workflows import BuildWorkflow, DevSecOpsWorkflow, GitopsWorkflow
 
     s = settings()
     miss = config.missing_required(role=a.role)
@@ -471,7 +494,7 @@ async def cmd_worker(a: argparse.Namespace) -> None:
     if a.role == "scan":       # worker scan: Trivy + Semgrep, queue terpisah agar scan berat tidak menahan build
         queue, wfs, acts = s.scan_queue, [DevSecOpsWorkflow], scan.ALL
     else:
-        queue, wfs, acts = s.task_queue, [BuildWorkflow], ALL
+        queue, wfs, acts = s.task_queue, [BuildWorkflow, GitopsWorkflow], [*ALL, gitops_update]
     w = Worker(client, task_queue=queue, workflows=wfs, activities=acts,
                max_concurrent_activities=a.concurrency, graceful_shutdown_timeout=timedelta(seconds=a.grace))
     # SIGTERM (rollout/restart pod): berhenti mengambil tugas baru, tunggu build berjalan maks --grace detik.
@@ -539,6 +562,8 @@ def build_parser() -> argparse.ArgumentParser:
                     help="build di mesin worker (buildx docker-container) lalu push; tidak memakai kuota Build Cloud")
     bm.add_argument("--cloud", action="store_true", help="paksa Docker Build Cloud (default, kecuali BUILD_MODE=local)")
     b.add_argument("--scan", action="store_true", help="setelah build/push: picu DevSecOps scan (async, child workflow)")
+    b.add_argument("--deploy", action="store_true",
+                   help="setelah image tersedia: update tag di repo GitOps (push/PR, tidak pernah merge; GITOPS_WRITE)")
 
     sc = sub.add_parser("scan", help="DevSecOps scan async (Trivy fs + image, Semgrep) → laporan + notif")
     sc.add_argument("repo", help="nama repo (org dari GITHUB_ORG) atau org/repo")
@@ -574,13 +599,14 @@ def build_parser() -> argparse.ArgumentParser:
     g = sub.add_parser("gitops", help="lokasi manifest GitOps & rencana update tag image (read-only)")
     gsub = g.add_subparsers(dest="gcmd", required=True)
     gr = gsub.add_parser("resolve", help="repo GitOps, branch, file, dan mode (PR/push) untuk REPO REF")
-    gd = gsub.add_parser("deploy", help="rencana update tag image di manifest GitOps (saat ini wajib --dry-run)")
+    gd = gsub.add_parser("deploy", help="update tag image di manifest GitOps: push/PR (GITOPS_WRITE) atau --dry-run")
     for x in (gr, gd):
         x.add_argument("repo", help="nama repo (org dari GITHUB_ORG) atau org/repo")
         x.add_argument("ref", help="branch (develop, staging, sandbox) atau tag v* / v*-sls")
         x.add_argument("--json", action="store_true", help="keluaran JSON")
     gd.add_argument("--tag", help="tag image (default: aturan doa build: tag v* apa adanya, branch → sha7)")
     gd.add_argument("--dry-run", action="store_true", help="hanya rencana + diff, tanpa menulis ke repo GitOps")
+    gd.add_argument("--follow", action="store_true", help="ikuti workflow update sampai selesai (tanpa --dry-run)")
     gd.add_argument("--allow-downgrade", action="store_true",
                     help="izinkan tag semver lebih lama dari yang sedang dipakai (default ditolak)")
 

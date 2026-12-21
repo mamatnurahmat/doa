@@ -75,7 +75,9 @@ doa scans                                       # scan terakhir
 doa worker --role scan                          # worker DevSecOps (butuh trivy, semgrep, git)
 
 doa gitops resolve api-gateway v1.2.3           # repo GitOps, branch, file manifest, mode PR/push
-doa gitops deploy api-gateway v1.2.3 --dry-run  # rencana update tag + diff (read-only; push/PR = fase berikutnya)
+doa gitops deploy api-gateway v1.2.3 --dry-run  # rencana update tag + diff (read-only)
+doa gitops deploy api-gateway v1.2.3 --follow   # push/PR sungguhan (GITOPS_WRITE=true; tidak pernah merge)
+doa build api-gateway develop --deploy          # build lalu update tag di repo GitOps (child async)
 ```
 
 Contoh `follow`:
@@ -116,12 +118,17 @@ ada (tidak ada build ganda ke tag yang sama). Setiap eksekusi punya `run_id` uni
 
 Workflow id `scan-<repo>-<tag>`. Rincian, diagram, dan hasil uji: [docs/PRD-devsecops.md](docs/PRD-devsecops.md).
 
-## GitOps (F1: read-only)
+## GitOps
 
 Lokasi manifest deploy dibaca dari collection mapping PocketBase (`GITOPS_MAP_URL`, `GITOPS_MAP_COLLECTION`).
 `doa gitops deploy --dry-run` menghitung rencana: `would-push`, `would-pr`, `pr-exists`, `no-change`, atau masalah
 (`no-route`, `not-found`, `no-match`, `image-missing`, `downgrade` → exit 1). Tag semver lebih lama dari yang
-sedang dipakai ditolak kecuali `--allow-downgrade`. Rincian dan hasil uji paritas: [docs/PRD-gitops.md](docs/PRD-gitops.md).
+sedang dipakai ditolak kecuali `--allow-downgrade`.
+
+Tanpa `--dry-run`, `GitopsWorkflow` menulis: push langsung (mode direct) atau branch + PR (mode pr, selalu untuk
+main/master), dengan blob sha agar tidak menimpa perubahan orang lain. Penulisan hanya aktif bila
+`GITOPS_WRITE=true` di worker dan API; token tulis `GITOPS_TOKEN` (akun bot, kosong = `GITHUB_TOKEN`).
+doa tidak pernah me-merge PR. Rincian dan hasil uji: [docs/PRD-gitops.md](docs/PRD-gitops.md).
 
 ## Pengembangan
 
