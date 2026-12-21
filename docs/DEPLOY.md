@@ -28,7 +28,9 @@ docker buildx build --platform linux/amd64 -t <registry>/doa:<versi> --push .
 ```
 
 Default image: `DOA_LOG_STDOUT=true` (log build ikut ke stdout pod), `DOA_LOG_DIR=/var/lib/doa/logs`,
-`BUILDX_BIN` menunjuk buildx bawaan image, dan tidak ada file `.env` di dalam image.
+`BUILDX_BIN` menunjuk buildx bawaan image, dan tidak ada file `.env` di dalam image. Worker tidak butuh file
+netrc: sejak 0.3.3, bila `BUILD_NETRC` tidak ada, doa membuat netrc sementara (0600) dari `GITHUB_USER`/`GITHUB_TOKEN`
+untuk secret build `netrc` dan menghapusnya setelah build.
 
 Worker DevSecOps memakai target `scanner` (git, openssh, Trivy 0.58.1, Semgrep 1.175.0; default
 `CMD worker --role scan`):

@@ -1,6 +1,7 @@
 # PRD — doa DevSecOps scan (`DevSecOpsWorkflow`)
 
-Status: **0.3.1** — berjalan di cluster (fase 1: scan manual). Kondisi terkini dan hasil uji: §10.
+Status: **0.3.3** — berjalan di cluster (fase 1: scan manual). Fitur scan tidak berubah sejak 0.3.1; 0.3.2–0.3.3
+hanya perbaikan build (`IMAGE_TAG` untuk tag `v*`, secret `netrc` sementara). Kondisi terkini dan hasil uji: §10.
 Melengkapi [PRD.md](PRD.md) (build) dan [SECURITY.md](SECURITY.md) (mode aman build).
 
 ## 1. Latar belakang
@@ -208,7 +209,7 @@ curl -sS "$DOA_API_URL/v1/scans/scan-api-gateway-9b838f4" -H "Authorization: Bea
   webhook dipindah ke `/v1/scans` di belakang flag setelah hasil paritas cocok.
 - Rollback: hapus worker scan dan route `/v1/scans` di gateway; pipeline lama tetap berjalan di fase 1.
 
-## 10. Kondisi terkini & hasil uji (2026-12-20)
+## 10. Kondisi terkini & hasil uji (2026-12-20, diperbarui 2026-12-21)
 
 ### Yang sudah berjalan
 
@@ -226,7 +227,7 @@ curl -sS "$DOA_API_URL/v1/scans/scan-api-gateway-9b838f4" -H "Authorization: Bea
 
 | Uji | Hasil |
 |---|---|
-| Unit + integrasi (`pytest`, 62 test; 8 khusus scan: activity end-to-end dengan Trivy/Semgrep palsu, repo laporan bare, server notifikasi) | ✔ lulus |
+| Unit + integrasi (`pytest`, 67 test sejak 0.3.3; 8 khusus scan: activity end-to-end dengan Trivy/Semgrep palsu, repo laporan bare, server notifikasi) | ✔ lulus |
 | Token tidak muncul di argv Trivy, file log, maupun heartbeat | ✔ diuji otomatis |
 | Endpoint gateway: tanpa token 401, POST tanpa header `Authorization` 429, id tidak ada 404, input salah 400 | ✔ |
 | Paritas 3 repo yang punya laporan pipeline lama (1 gateway, 2 service Go), commit sama | CVE image, CVE source, dan SAST **identik** di ketiganya; 1 repo gateway tambahan tanpa laporan lama juga selesai normal |

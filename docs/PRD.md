@@ -2,8 +2,8 @@
 
 | | |
 |---|---|
-| Status | v0.3.1: build (cloud / lokal), API + CLI mode klien, mode aman build, DevSecOps scan — berjalan di cluster · ReleaseWorkflow (v0.2) dan v0.4 direncanakan |
-| Tanggal | 2026-12-20 |
+| Status | v0.3.3: build (cloud / lokal), API + CLI mode klien, mode aman build, DevSecOps scan — berjalan di cluster (0.3.2–0.3.3: `IMAGE_TAG` untuk tag `v*`, secret `netrc` sementara) · ReleaseWorkflow (v0.2) dan v0.4 direncanakan |
+| Tanggal | 2026-12-21 |
 | Pemilik | @mamatnurahmat |
 | Repo | https://github.com/mamatnurahmat/doa |
 | Dokumen terkait | [PRD-build.md](PRD-build.md) (rincian proses build) · [PRD-devsecops.md](PRD-devsecops.md) (DevSecOps scan) · [SECURITY.md](SECURITY.md) (mode aman) · [DEPLOY.md](DEPLOY.md) (Kubernetes + API) · [QUICKSTART.md](QUICKSTART.md) (pemasangan pengguna baru) |

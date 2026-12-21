@@ -497,6 +497,10 @@ Setelah menghapus, cabut juga token yang tidak dipakai lagi di halaman token Git
 | `buildx exit 1` | error di Dockerfile atau kode aplikasi | baca log di `~/.doa/logs/…`; perbaiki repo, jalankan lagi |
 | Simbol ✔/✖ tampil sebagai kotak (Windows) | terminal lama | pakai Windows Terminal |
 | `HTTP 404` saat `doa build` | nama repo atau branch/tag salah, atau token tak punya akses | cek ejaan; pastikan token bisa membaca repo |
+| `HTTP 404: 404 page not found` untuk **semua** perintah (`doa list`, `doa quota`, `doa build`) | route doa hilang di API gateway (config gateway diganti versi tanpa `/doa/*`) | cek `curl <DOA_API_URL>/healthz` (harus 200); minta admin memasang ulang route doa di gateway |
+| `vite-api-url: ERROR … IMAGE_TAG/VERSION/.ref bukan tag rilis` (atau Dockerfile lain yang butuh tag) | Dockerfile membaca tag rilis dari `IMAGE_TAG`; worker < 0.3.2 tidak mengirimnya | perbarui worker ke ≥ 0.3.2, atau tambahkan `--build-arg IMAGE_TAG=<tag>` |
+| `awk: /root/.netrc: No such file or directory` | Dockerfile memakai `--mount=type=secret,id=netrc`; worker < 0.3.3 tanpa file `BUILD_NETRC` tidak mengirim secret itu | perbarui worker ke ≥ 0.3.3, atau isi `BUILD_NETRC` dengan file netrc yang ada |
+| `failed to initialize builder … DeadlineExceeded` | gangguan sesaat koneksi ke Docker Build Cloud | jalankan build lagi |
 | Scan diam di RUNNING tanpa langkah | tidak ada worker scan pada `TEMPORAL_SCAN_QUEUE` | minta admin memeriksa worker scan, atau jalankan `doa worker --role scan` (butuh trivy, semgrep) |
 | `⏭ master/main tidak di-scan` | branch rilis dipindai lewat tag `v*` | scan tag-nya, atau tambahkan `--force` |
 | Langkah `scan_image` gagal, laporan menulis "_scan tidak tersedia_" untuk image | image `<org>/<repo>:<tag>` belum ada di registry | build dulu (`doa build REPO REF --scan`), lalu scan ulang |
