@@ -145,6 +145,7 @@ sequenceDiagram
 | Unit (`pytest`, GitHub palsu) | push direct hanya mengubah tag image (sidecar utuh, committer & blob sha benar); mode PR membuat branch + PR, base tidak disentuh, tanpa panggilan merge; `no-change`/`downgrade`/`no-route` tanpa tulis; blob basi → 409; gagal setelah branch dibuat → branch dihapus; gerbang API 403/202; total 87 tes |
 | E2E Temporal sungguhan (worker uji di queue terpisah; harness memblokir semua panggilan GitHub selain GET) | `downgrade` → FAILED `GitopsRejected` · tag yang sudah terpasang → COMPLETED `no-change` · `--allow-downgrade` mode PR → sampai ke tulis pertama (`POST git/refs` repo GitOps yang benar), diblokir, 4 percobaan · `build --deploy` → `skipped-exists` → child `gitops-…` → `no-change`, `follow` mengikuti child |
 | Bukti tanpa tulis | branch & commit repo GitOps diperiksa setelah uji: tidak ada yang dibuat doa |
+| Uji tulis pertama (repo GitOps nyata, mode PR) | tag patch baru di commit yang sama dengan tag sebelumnya → pipeline lama membangun image & membuka PR; doa mendeteksinya sebagai `pr-exists` (diff identik). PR lama ditutup → `doa gitops deploy` membuat PR pengganti dalam 12 dtk (1 file, +1/−1, diff identik dengan PR lama, committer bot doa, branch tujuan tidak tersentuh); dijalankan ulang → `pr-exists`, tidak ada PR ganda |
 
 ## 7. Fase berikutnya
 

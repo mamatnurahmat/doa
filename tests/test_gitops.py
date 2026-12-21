@@ -333,6 +333,7 @@ def test_execute_pr_mode_creates_branch_and_pr_never_merges():
     assert "acme/svc-api:v1.3.0" in fake.files[("acme-org/gitops-a", out["branch"], path)]
     pr = fake.pulls[0]
     assert pr["base"] == "main" and pr["head"] == out["branch"] and "Tidak di-merge otomatis" in pr["body"]
+    assert "Dibuat oleh doa atas permintaan alice." in pr["body"]
     assert not any("merge" in c[1] for c in fake.calls)
 
 

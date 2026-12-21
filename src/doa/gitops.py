@@ -399,10 +399,10 @@ def execute(s: Settings, repo: str, ref: str, image: str, *, sha: str = "", allo
     if p.status == "would-push" and branch in DIRECT_BRANCHES_PR:      # pertahanan berlapis: main/master → PR
         raise GitopsRequestError(f"menolak push langsung ke {full}@{branch}: main/master hanya lewat PR")
     new, _ = apply_update(seen["content"], name, tag)
-    by = f" oleh {requested_by}" if requested_by else ""
+    by = f" atas permintaan {requested_by}" if requested_by else ""
     via = f" via {trigger}" if trigger else ""
     message = (f"chore(gitops): update {short} → {tag} ({path})\n\n"
-               f"Sumber: {repo}@{ref}{(' ' + sha[:7]) if sha else ''}. Dibuat doa{by}{via}.")
+               f"Sumber: {repo}@{ref}{(' ' + sha[:7]) if sha else ''}. Dibuat oleh doa{by}{via}.")
     body = {"message": message, "content": base64.b64encode(new.encode()).decode(),
             "sha": seen["blob"], "committer": {"name": s.gitops_git_name, "email": s.gitops_git_email}}
     put = f"/repos/{full}/contents/{urllib.parse.quote(path)}"
