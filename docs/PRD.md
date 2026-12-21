@@ -294,6 +294,7 @@ POC: rebuild service API gateway branch develop, build 25 detik, total 28 detik,
 | v0.2 | ReleaseWorkflow + gerbang persetujuan, context build ber-sha, PR GitOps (tanpa merge) |
 | v0.2 (sebagian) | Dockerfile, `doa api` + CLI mode klien, worker graceful shutdown, panduan [DEPLOY.md](DEPLOY.md) |
 | v0.2.1 | Mode aman build: tanpa build-arg kredensial, pre-flight Dockerfile, pemeriksaan image ([SECURITY.md](SECURITY.md)) |
+| v0.4.0 | `doa gitops resolve` + `deploy --dry-run` (F1 read-only, mapping PocketBase, pengaman downgrade, dedupe PR); API `/v1/gitops*`: [PRD-gitops.md](PRD-gitops.md) |
 | v0.3.3 | Secret build `netrc` selalu tersedia: tanpa file `BUILD_NETRC`, doa membuat netrc sementara (0600) dari GITHUB_USER/GITHUB_TOKEN, padanan langkah pipeline Tekton; Dockerfile Go dengan `RUN --mount=type=secret,id=netrc` tidak gagal lagi di worker cluster |
 | v0.3.2 | Build ref tag `v*` otomatis mengirim `--build-arg IMAGE_TAG=<tag>` (padanan file `.ref` Tekton), sehingga Dockerfile yang memilih konfigurasi per tag tidak gagal; nilai dari user tetap menang |
 | v0.3.1 | Path temuan Semgrep/Trivy relatif terhadap root repo (laporan antar-run bisa dibandingkan) |

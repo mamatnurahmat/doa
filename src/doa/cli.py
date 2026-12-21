@@ -387,6 +387,60 @@ async def cmd_scans(a: argparse.Namespace) -> None:
               f"{r['workflow_id']}  {r.get('requested_by') or ''}")
 
 
+# ───────────────────────── gitops (F1: read-only) ─────────────────────────
+GITOPS_PROBLEM = {"no-route", "dead-repo", "not-found", "no-match", "image-missing", "downgrade"}
+
+
+def _print_target(t: dict) -> None:
+    mode = f"PR ke {t['branch']}" if t["mode"] == "pr" else f"push langsung ke {t['branch']}"
+    print(f"   repo GitOps : {t['gitops_repo']} @ {t['branch']}\n"
+          f"   file        : {t['path']}\n"
+          f"   namespace   : {t['namespace'] or '-'} ({t['infra']}, {t['env']})\n"
+          f"   mode        : {mode}\n"
+          f"   sumber      : {t['source']}" + (f" · {t['candidates']} kandidat, dipilih deterministik"
+                                                if t.get("candidates", 1) > 1 else ""))
+
+
+async def cmd_gitops(a: argparse.Namespace) -> None:
+    from . import gitops
+
+    api = _api()
+    if a.gcmd == "resolve":
+        r = (await asyncio.to_thread(api.gitops_route, a.repo, a.ref) if api
+             else await asyncio.to_thread(gitops.route, settings(), a.repo, a.ref))
+        if a.json:
+            print(json.dumps(r, indent=2, ensure_ascii=False))
+            return
+        if not r["target"]:
+            sys.exit(f"🚫 {r['repo']} @ {r['ref']}: tidak ada mapping"
+                     + (f" untuk kunci {r['key']}" if r["key"] else " (ref bukan develop/staging/sandbox/tag v*)")
+                     + f" di {r['map']['collection']} ({r['map']['rows']} baris)")
+        print(f"🧭 {r['repo']} @ {r['ref']} → kunci {r['key']}")
+        _print_target(r["target"])
+        return
+    if not a.dry_run:
+        raise ConfigError("update GitOps sungguhan belum aktif (fase berikutnya): pakai `--dry-run`")
+    p = (await asyncio.to_thread(api.gitops_plan, a.repo, a.ref, a.tag or "", a.allow_downgrade) if api
+         else await asyncio.to_thread(gitops.dry_run, settings(), a.repo, a.ref, a.tag or "", a.allow_downgrade))
+    if a.json:
+        print(json.dumps(p, indent=2, ensure_ascii=False))
+    else:
+        icon = "⚠" if p["status"] in GITOPS_PROBLEM else ("✔" if p["status"] in ("no-change", "pr-exists") else "🧪")
+        print(f"🧪 dry-run {p['image']}  ({p['repo']}@{p['ref']} {p.get('sha', '')[:7]})")
+        if p["target"]:
+            _print_target(p["target"])
+            print(f"   tag saat ini: {', '.join(p['current']) or '-'}")
+        if p.get("image_ready") is not None:
+            print(f"   image       : {'ada di registry' if p['image_ready'] else 'BELUM ada di registry'}")
+        if p.get("open_pr"):
+            print(f"   PR open     : #{p['open_pr']['number']} {p['open_pr']['url']}")
+        print(f"{icon} {p['status']}: {p['message']}")
+        if p.get("diff"):
+            print("\n" + p["diff"].rstrip())
+    if p["status"] in GITOPS_PROBLEM:
+        sys.exit(1)
+
+
 # ───────────────────────── quota ─────────────────────────
 async def cmd_quota(a: argparse.Namespace) -> None:
     api = _api()
@@ -515,6 +569,19 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("tunnel", help="port-forward frontend Temporal")
 
+    g = sub.add_parser("gitops", help="lokasi manifest GitOps & rencana update tag image (read-only)")
+    gsub = g.add_subparsers(dest="gcmd", required=True)
+    gr = gsub.add_parser("resolve", help="repo GitOps, branch, file, dan mode (PR/push) untuk REPO REF")
+    gd = gsub.add_parser("deploy", help="rencana update tag image di manifest GitOps (saat ini wajib --dry-run)")
+    for x in (gr, gd):
+        x.add_argument("repo", help="nama repo (org dari GITHUB_ORG) atau org/repo")
+        x.add_argument("ref", help="branch (develop, staging, sandbox) atau tag v* / v*-sls")
+        x.add_argument("--json", action="store_true", help="keluaran JSON")
+    gd.add_argument("--tag", help="tag image (default: aturan doa build: tag v* apa adanya, branch → sha7)")
+    gd.add_argument("--dry-run", action="store_true", help="hanya rencana + diff, tanpa menulis ke repo GitOps")
+    gd.add_argument("--allow-downgrade", action="store_true",
+                    help="izinkan tag semver lebih lama dari yang sedang dipakai (default ditolak)")
+
     qt = sub.add_parser("quota", help="perkiraan pemakaian & kuota Docker Build Cloud")
     qt.add_argument("--days", type=int, default=7, help="jendela waktu (default 7 = retensi Temporal)")
 
@@ -542,7 +609,7 @@ def main(argv: list[str] | None = None) -> None:
             return
         fn = {"doctor": cmd_doctor, "build": cmd_build, "follow": cmd_follow, "status": cmd_status,
               "list": cmd_list, "worker": cmd_worker, "quota": cmd_quota, "scan": cmd_scan,
-              "scans": cmd_scans}[a.cmd]
+              "scans": cmd_scans, "gitops": cmd_gitops}[a.cmd]
         asyncio.run(fn(a))
     except (ConfigError, RequestError, ApiError) as e:
         sys.exit(f"❌ {e}")

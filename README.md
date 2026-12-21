@@ -73,6 +73,9 @@ doa scan api-gateway develop --follow           # DevSecOps: trivy fs + image, s
 doa build api-gateway develop --scan            # build lalu scan (child workflow, async)
 doa scans                                       # scan terakhir
 doa worker --role scan                          # worker DevSecOps (butuh trivy, semgrep, git)
+
+doa gitops resolve api-gateway v1.2.3           # repo GitOps, branch, file manifest, mode PR/push
+doa gitops deploy api-gateway v1.2.3 --dry-run  # rencana update tag + diff (read-only; push/PR = fase berikutnya)
 ```
 
 Contoh `follow`:
@@ -112,6 +115,13 @@ ada (tidak ada build ganda ke tag yang sama). Setiap eksekusi punya `run_id` uni
 | gerbang | `--fail-on CRITICAL\|HIGH` → workflow gagal bila ada temuan di atas ambang (laporan tetap terbit) | — |
 
 Workflow id `scan-<repo>-<tag>`. Rincian, diagram, dan hasil uji: [docs/PRD-devsecops.md](docs/PRD-devsecops.md).
+
+## GitOps (F1: read-only)
+
+Lokasi manifest deploy dibaca dari collection mapping PocketBase (`GITOPS_MAP_URL`, `GITOPS_MAP_COLLECTION`).
+`doa gitops deploy --dry-run` menghitung rencana: `would-push`, `would-pr`, `pr-exists`, `no-change`, atau masalah
+(`no-route`, `not-found`, `no-match`, `image-missing`, `downgrade` → exit 1). Tag semver lebih lama dari yang
+sedang dipakai ditolak kecuali `--allow-downgrade`. Rincian dan hasil uji paritas: [docs/PRD-gitops.md](docs/PRD-gitops.md).
 
 ## Pengembangan
 

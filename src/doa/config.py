@@ -90,6 +90,13 @@ KEYS: list[Key] = [
     Key("REPORT_GIT_EMAIL", "doa-devsecops@users.noreply.github.com", "devsecops", "email author commit laporan"),
     Key("NOTIF_URL", "", "devsecops", "URL POST notifikasi JSON {title,message,repo,priority} (kosong = tanpa notif)"),
     Key("SCAN_HOOK", "", "devsecops", "perintah setelah laporan (env DOA_SCAN_*; non-fatal), mis. sinkron CVE"),
+    Key("GITOPS_MAP_URL", "", "gitops", "URL dasar API PocketBase yang memuat collection mapping GitOps "
+        "(…/api/collections/<collection>/records); kosong = fitur gitops nonaktif"),
+    Key("GITOPS_MAP_COLLECTION", "gitops_map", "gitops", "nama collection mapping (src_repo, src_ref → "
+        "dest_gitops_repo, dest_gitops_branch, dest_yaml_path, update_mode)"),
+    Key("GITOPS_MAP_TTL", "60", "gitops", "detik cache mapping di memori"),
+    Key("GITOPS_ORG", "", "gitops", "org repo GitOps (kosong = GITHUB_ORG)"),
+    Key("GITOPS_DEAD_REPOS", "", "gitops", "repo GitOps yang tidak boleh dipakai lagi, pisahkan koma"),
 ]
 CLIENT_REQUIRED = ("DOA_API_URL", "DOA_API_TOKEN")
 KEY_NAMES = [k.name for k in KEYS]
@@ -206,6 +213,11 @@ class Settings:
     report_git_email: str = "doa-devsecops@users.noreply.github.com"
     notif_url: str = ""
     scan_hook: str = ""
+    gitops_map_url: str = ""
+    gitops_map_collection: str = "gitops_map"
+    gitops_map_ttl: float = 60.0
+    gitops_org: str = ""
+    gitops_dead_repos: tuple[str, ...] = ()
 
 
 # Lokasi plugin buildx bawaan Docker Desktop / Docker Engine per OS (dicari setelah PATH).
@@ -274,6 +286,11 @@ def settings() -> Settings:
         report_git_email=v["REPORT_GIT_EMAIL"] or "doa-devsecops@users.noreply.github.com",
         notif_url=v["NOTIF_URL"].strip(),
         scan_hook=v["SCAN_HOOK"].strip(),
+        gitops_map_url=v["GITOPS_MAP_URL"].strip().rstrip("/"),
+        gitops_map_collection=v["GITOPS_MAP_COLLECTION"].strip() or "gitops_map",
+        gitops_map_ttl=float(v["GITOPS_MAP_TTL"] or 60),
+        gitops_org=v["GITOPS_ORG"].strip() or v["GITHUB_ORG"].strip(),
+        gitops_dead_repos=tuple(r.strip() for r in v["GITOPS_DEAD_REPOS"].split(",") if r.strip()),
     )
 
 

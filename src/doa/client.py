@@ -66,5 +66,12 @@ class ApiClient:
     def list(self, limit: int = 10) -> list[dict]:
         return self.call("GET", "/v1/builds", query={"limit": limit})
 
+    def gitops_route(self, repo: str, ref: str) -> dict:
+        return self.call("GET", "/v1/gitops/routes", query={"repo": repo, "ref": ref})
+
+    def gitops_plan(self, repo: str, ref: str, tag: str = "", allow_downgrade: bool = False) -> dict:
+        return self.call("POST", "/v1/gitops", {"repo": repo, "ref": ref, "tag": tag, "dry_run": True,
+                                                "allow_downgrade": allow_downgrade})
+
     def quota(self, days: int = 7) -> dict:
         return self.call("GET", "/v1/quota", query={"days": days})

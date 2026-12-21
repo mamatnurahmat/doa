@@ -30,6 +30,7 @@ from urllib.parse import parse_qs, urlsplit
 
 from . import __version__
 from .config import ConfigError
+from .gitops import GitopsRequestError
 from .models import SCANNERS, BuildRequest, ScanRequest
 from .service import SCAN_ID_RE, WORKFLOW_ID_RE, RequestError, validate, validate_scan
 
@@ -78,6 +79,8 @@ class Ops:
     quota: Callable[[int], Any]
     start_scan: Callable[[Any], Any] | None = None
     list_scans: Callable[[int], Any] | None = None
+    gitops_route: Callable[[str, str], Any] | None = None        # (repo, ref) → coroutine
+    gitops_plan: Callable[[str, str, str, bool], Any] | None = None  # (repo, ref, tag, allow_downgrade) → coroutine
 
 
 def _rpc_not_found(e: Exception) -> bool:
@@ -121,7 +124,17 @@ class App:
                 if not SCAN_ID_RE.match(m.group(1)):
                     return 400, {"error": "workflow id scan tidak valid (scan-…)"}
                 return 200, self.run(self.ops.status(m.group(1)))
+            if path == "/v1/gitops/routes" and method == "GET" and self.ops.gitops_route:
+                return 200, self.run(self.ops.gitops_route(_str(query, "repo"), _str(query, "ref")))
+            if path == "/v1/gitops" and method == "POST" and self.ops.gitops_plan:
+                d = self._body(body)
+                if d.get("dry_run") is not True:
+                    return 501, {"error": "update GitOps sungguhan belum aktif (fase berikutnya); kirim \"dry_run\": true"}
+                return 200, self.run(self.ops.gitops_plan(str(d.get("repo") or ""), str(d.get("ref") or ""),
+                                                          str(d.get("tag") or ""), d.get("allow_downgrade") is True))
             return 404, {"error": f"tidak ada endpoint {method} {path}"}
+        except GitopsRequestError as e:
+            return 400, {"error": str(e)}
         except RequestError as e:
             return 400, {"error": str(e)}
         except Exception as e:  # noqa: BLE001
@@ -174,6 +187,10 @@ class App:
         return req
 
 
+def _str(query: dict, key: str) -> str:
+    return str((query.get(key) or [""])[0]).strip()
+
+
 def _int(query: dict, key: str, default: int, lo: int, hi: int) -> int:
     try:
         v = int((query.get(key) or [default])[0])
@@ -222,7 +239,7 @@ def make_handler(app: App) -> type[BaseHTTPRequestHandler]:
 
 
 def serve(listen: str) -> None:
-    from . import service
+    from . import gitops, service
     from .config import settings, values
 
     s = settings()
@@ -238,7 +255,9 @@ def serve(listen: str) -> None:
     client = run(service.connect_temporal(), 30)
     ops = Ops(start=lambda r: service.start_build(client, r), status=lambda w: service.build_status(client, w),
               list=lambda n: service.list_builds(client, n), quota=lambda d: service.quota_report(client, d),
-              start_scan=lambda r: service.start_scan(client, r), list_scans=lambda n: service.list_scans(client, n))
+              start_scan=lambda r: service.start_scan(client, r), list_scans=lambda n: service.list_scans(client, n),
+              gitops_route=lambda r, f: asyncio.to_thread(gitops.route, s, r, f),
+              gitops_plan=lambda r, f, t, dg: asyncio.to_thread(gitops.dry_run, s, r, f, t, dg))
     app = App(ops, run, tokens, s.api_allowed_modes, s.github_org, s.platform)
     host, port = listen.rsplit(":", 1)
     httpd = ThreadingHTTPServer((host, int(port)), make_handler(app))
