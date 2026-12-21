@@ -85,3 +85,22 @@ def test_build_argv_rejects_credential_build_arg():
         with pytest.raises(ApplicationError) as e:
             build_argv(BuildSpec(source=_src(), platform="", build_args=[arg]), config.settings())
         assert e.value.type == "UnsafeBuildArg" and e.value.non_retryable
+
+
+def test_tag_build_sends_image_tag():
+    config.set_overrides(["CLOUD_BUILDER=acme/b", "BUILD_NETRC="])
+    src = _src(ref="v1.4.10", ref_id="v1.4.10", branch_env="production", image="acme/api-gateway:v1.4.10")
+    argv = build_argv(BuildSpec(source=src, platform="", build_args=[]), config.settings())
+    build_args = [argv[i + 1] for i, x in enumerate(argv) if x == "--build-arg"]
+    assert build_args[:2] == ["BRANCH=production", "IMAGE_TAG=v1.4.10"]
+    assert argv[-1].endswith("#v1.4.10")
+
+
+def test_image_tag_not_sent_for_branch_and_user_value_wins():
+    config.set_overrides(["CLOUD_BUILDER=acme/b", "BUILD_NETRC="])
+    argv = build_argv(BuildSpec(source=_src(), platform="", build_args=[]), config.settings())
+    assert not [a for a in argv if a.startswith("IMAGE_TAG=")]
+    src = _src(ref="v1.4.4", ref_id="v1.4.4", branch_env="production", image="acme/api-gateway:v1.4.4")
+    argv = build_argv(BuildSpec(source=src, platform="", build_args=["IMAGE_TAG=v1.4.4-sls"]),
+                      config.settings())
+    assert [a for a in argv if a.startswith("IMAGE_TAG=")] == ["IMAGE_TAG=v1.4.4-sls"]

@@ -181,7 +181,7 @@ Aturan (paritas bq):
 
 - `ref_id`: ref cocok `^v\d` → ref apa adanya; selain itu 7 karakter pertama sha.
 - `BRANCH`: `v*` → production; develop/staging/sandbox → sama; `development` di repo FE → develop; lainnya → staging.
-- Build-arg: `BRANCH`, `PORT`, `PORT2`, `PROJECT` dari cicd.json. Tidak ada build-arg kredensial (mode aman, [SECURITY.md](SECURITY.md)); `--provenance=mode=min`.
+- Build-arg: `BRANCH`, `PORT`, `PORT2`, `PROJECT` dari cicd.json, plus `IMAGE_TAG=<tag>` untuk ref tag `v*` (sejak 0.3.2; padanan file `.ref` pipeline Tekton, nilai dari `--build-arg IMAGE_TAG=` menang). Tidak ada build-arg kredensial (mode aman, [SECURITY.md](SECURITY.md)); `--provenance=mode=min`.
 - Secret: `GIT_AUTH_TOKEN` (mode https), `netrc` (bila ada), `github_user`, `github_token`.
 - Klasifikasi gagal: pola TLS handshake timeout, i/o timeout, connection reset, 50x, unexpected EOF, context canceled → `TransientBuildError` (retry); pesan kuota (hanya mode cloud) → `QuotaExceeded`; selain itu `BuildFailed`.
 - Mode lokal: builder buildx `docker-container` di mesin worker (batas resource lewat `--driver-opt`), `DOCKER_HOST` dari context Docker aktif, push ke Docker Hub dengan login yang sama. Rincian: [PRD-build §6.6](PRD-build.md#66-mode-lokal-local_build).
@@ -294,6 +294,7 @@ POC: rebuild service API gateway branch develop, build 25 detik, total 28 detik,
 | v0.2 | ReleaseWorkflow + gerbang persetujuan, context build ber-sha, PR GitOps (tanpa merge) |
 | v0.2 (sebagian) | Dockerfile, `doa api` + CLI mode klien, worker graceful shutdown, panduan [DEPLOY.md](DEPLOY.md) |
 | v0.2.1 | Mode aman build: tanpa build-arg kredensial, pre-flight Dockerfile, pemeriksaan image ([SECURITY.md](SECURITY.md)) |
+| v0.3.2 | Build ref tag `v*` otomatis mengirim `--build-arg IMAGE_TAG=<tag>` (padanan file `.ref` Tekton), sehingga Dockerfile yang memilih konfigurasi per tag tidak gagal; nilai dari user tetap menang |
 | v0.3.1 | Path temuan Semgrep/Trivy relatif terhadap root repo (laporan antar-run bisa dibandingkan) |
 | v0.3.0 | DevSecOpsWorkflow (`doa scan`, `build --scan`, `/v1/scans`, worker `--role scan`): [PRD-devsecops.md](PRD-devsecops.md) |
 | v0.3 | Worker in-cluster di produksi tim, search attribute `Repo/Ref/ImageTag` |

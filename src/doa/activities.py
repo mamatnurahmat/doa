@@ -1,7 +1,7 @@
 """Activity build: resolve source → cek image → build Docker Build Cloud → verifikasi.
 
 Perintah buildx disusun seperti `bq <repo> <ref> --remote --cloud` (builder cloud, --no-cache,
-resource limit, build-arg BRANCH/PORT/PORT2/PROJECT, tag, --push) dengan MODE AMAN:
+resource limit, build-arg BRANCH/PORT/PORT2/PROJECT, IMAGE_TAG untuk tag v*, tag, --push) dengan MODE AMAN:
 kredensial hanya lewat BuildKit secret (GIT_AUTH_TOKEN, netrc, github_user, github_token), tidak
 pernah sebagai build-arg, dan provenance `mode=min`. Sebelum build, Dockerfile diperiksa (pre-flight);
 setelah push, history dan provenance image diperiksa agar tidak memuat nilai token.
@@ -151,6 +151,11 @@ def build_argv(spec: BuildSpec, s: Settings) -> list[str]:
     extra = list(spec.build_args)
     if not any(a.startswith("BRANCH=") for a in extra):
         argv += ["--build-arg", f"BRANCH={src.branch_env}"]
+    # Tag rilis (v*): kirim juga IMAGE_TAG=<tag>, padanan file `.ref` yang ditulis step clone Tekton.
+    # Dockerfile yang memilih konfigurasi per tag (mis. URL API frontend) membacanya; tanpa ARG
+    # IMAGE_TAG build-arg ini diabaikan. Build branch/commit tidak mengirimnya; nilai dari user menang.
+    if remote.TAG_LIKE.match(src.ref) and not any(a.startswith("IMAGE_TAG=") for a in extra):
+        argv += ["--build-arg", f"IMAGE_TAG={src.ref_id}"]
     for key in ("PORT", "PORT2", "PROJECT"):
         if src.cicd.get(key):
             argv += ["--build-arg", f"{key}={src.cicd[key]}"]
