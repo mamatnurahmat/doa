@@ -225,6 +225,7 @@ class Plan:
     diff: str = ""
     file_url: str = ""
     message: str = ""
+    warnings: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -260,8 +261,11 @@ def plan(s: Settings, repo: str, ref: str, image: str, *, store: MapStore | None
         p.status, p.message = "no-match", f"tidak ada `image: {name}:<tag>` di {t.path}"
         return p
     if check_image:
-        p.image_ready = hub(image) is not None
-        if not p.image_ready:
+        try:
+            p.image_ready = hub(image) is not None
+        except ConfigError:     # mis. doa-api tanpa kredensial registry (hanya worker yang memegangnya)
+            p.warnings.append("image tidak dicek: kredensial registry tidak tersedia di server ini")
+        if p.image_ready is False:
             p.status, p.message = "image-missing", f"{image} belum ada di registry (build dulu)"
             return p
     if new == content:

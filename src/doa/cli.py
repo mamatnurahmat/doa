@@ -430,10 +430,12 @@ async def cmd_gitops(a: argparse.Namespace) -> None:
         if p["target"]:
             _print_target(p["target"])
             print(f"   tag saat ini: {', '.join(p['current']) or '-'}")
-        if p.get("image_ready") is not None:
-            print(f"   image       : {'ada di registry' if p['image_ready'] else 'BELUM ada di registry'}")
+        ready = p.get("image_ready")
+        print(f"   image       : {'tidak dicek' if ready is None else 'ada di registry' if ready else 'BELUM ada di registry'}")
         if p.get("open_pr"):
             print(f"   PR open     : #{p['open_pr']['number']} {p['open_pr']['url']}")
+        for w in p.get("warnings") or []:
+            print(f"⚠ {w}")
         print(f"{icon} {p['status']}: {p['message']}")
         if p.get("diff"):
             print("\n" + p["diff"].rstrip())

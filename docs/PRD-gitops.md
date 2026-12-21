@@ -1,6 +1,6 @@
 # PRD — doa gitops (update tag image di repo GitOps)
 
-Status: **F1 (0.4.0): read-only** — `doa gitops resolve` dan `doa gitops deploy --dry-run`. Penulisan ke repo
+Status: **F1 (0.4.0–0.4.1): read-only** — `doa gitops resolve` dan `doa gitops deploy --dry-run`. Penulisan ke repo
 GitOps (push/PR) adalah F2 dan belum aktif; doa **tidak pernah me-merge PR**.
 
 ## 1. Latar belakang
@@ -64,6 +64,8 @@ flowchart LR
 - Dedupe PR: PR open dengan head `…update-<nama-image>-<tag>[-…]` (batas token: `v2.5.4` ≠ `v2.5.40`) yang
   mengubah file yang sama → `pr-exists`.
 - `GITOPS_DEAD_REPOS`: repo GitOps lama yang tidak boleh dipakai → `dead-repo`.
+- Cek image butuh kredensial registry. Server API yang sengaja tidak memegangnya (hanya worker) tetap menghitung
+  rencana: `image_ready` = `null` dan `warnings` berisi "image tidak dicek". Pada F2 cek image dijalankan worker.
 
 Status masalah (`no-route`, `dead-repo`, `not-found`, `no-match`, `image-missing`, `downgrade`) → exit code 1.
 
@@ -89,6 +91,7 @@ API (token Bearer doa, sama dengan `/v1/builds`):
 | Paritas resolve vs layanan GitOps lama (fungsi resolve aslinya dijalankan offline pada data yang sama) | **582/582 lookup identik** (583 baris, 560 kunci, alias `development` ikut diuji) |
 | Paritas live (10 sampel ke layanan lama, jeda 1 dtk) | 10/10 identik (develop, development, sandbox, tag, tag `-sls`, kunci multi-target) |
 | Cakupan manifest (583 file dibaca via GitHub API) | 562 cocok; 21 `no-match` karena nama image di manifest ≠ nama repo (salah ketik nama image, image bersama, image infrastruktur) — layanan lama juga tidak bisa mengubahnya |
+| Gateway (rate limit router) | `max_rate 30/1m` tanpa `capacity` → bucket global 1 token (POST kedua dalam 2 dtk ditolak 503). Route POST diberi `capacity` = `max_rate`; status backend 400/401/501 kini diteruskan apa adanya |
 | Mode klien (CLI → `doa api` lokal) | resolve, dry-run, `downgrade` exit 1, `--allow-downgrade` → `would-pr`, tanpa `dry_run` → 501, tanpa token → 401 |
 
 Temuan data: 18 repo punya dua target untuk kunci `vX.Y.Z` (keduanya `repo_matched=true`); kedua alat memilih

@@ -228,3 +228,12 @@ def test_downgrade_guard():
     p = gitops.plan(_settings(), "svc-api", "v1.0.0", "acme/svc-api:v1.0.0", store=_store(),
                     read=lambda *a: DEPLOY, hub=lambda _i: {}, open_pr=lambda *a: None, allow_downgrade=True)
     assert p.status == "would-pr"
+
+
+def test_plan_without_registry_credentials():
+    def hub(_image):
+        raise gitops.ConfigError("DOCKERHUB_USER kosong")
+    p = gitops.plan(_settings(), "svc-api", "v1.3.0", "acme/svc-api:v1.3.0", store=_store(),
+                    read=lambda *a: DEPLOY, hub=hub, open_pr=lambda *a: None)
+    assert p.status == "would-pr" and p.image_ready is None
+    assert p.warnings == ["image tidak dicek: kredensial registry tidak tersedia di server ini"]
