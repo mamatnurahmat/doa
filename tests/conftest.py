@@ -13,3 +13,13 @@ def isolated_config(tmp_path, monkeypatch):
     config.set_overrides([])
     yield
     config.set_overrides([])
+
+
+@pytest.fixture(autouse=True)
+def dockerfiles(monkeypatch):
+    """Tanpa jaringan: Dockerfile repo dibaca dari dict ini (default: tidak ada → pre-flight dilewati)."""
+    from doa import remote
+
+    files: dict[str, str] = {}
+    monkeypatch.setattr(remote, "read_text", lambda full, ref, path: files.get(path))
+    return files

@@ -38,6 +38,8 @@ SECTIONS = {
     "registry": "Docker Hub",
     "build": "Build (Docker Build Cloud)",
     "runtime": "Runtime",
+    "api": "API HTTP (mode klien & server `doa api`)",
+    "devsecops": "DevSecOps scan (Trivy + Semgrep)",
 }
 
 KEYS: list[Key] = [
@@ -54,16 +56,54 @@ KEYS: list[Key] = [
     Key("DOCKERHUB_USER", "", "registry", "user Docker Hub", required=True),
     Key("DOCKERHUB_TOKEN", "", "registry", "access token Docker Hub", secret=True, required=True),
     Key("CLOUD_BUILDER", "", "build", "endpoint Docker Build Cloud <org>/<builder>", required=True),
+    Key("BUILD_MODE", "cloud", "build", "cloud = Docker Build Cloud (default) | local = build di mesin worker lalu push"),
+    Key("LOCAL_BUILDER", "doa-local", "build", "nama builder buildx lokal (driver docker-container) untuk mode local"),
+    Key("CLOUD_MINUTES_PLAN", "", "build", "kuota menit build per bulan dari paket Docker (untuk `doa quota`; kosong = belum diisi)"),
     Key("BUILDX_BIN", "", "build", "buildx resmi dengan driver cloud (kosong = cari otomatis)"),
     Key("GIT_CONTEXT", "https", "build", "https (secret GIT_AUTH_TOKEN) | ssh (butuh SSH_AUTH_SOCK)"),
     Key("BUILD_PLATFORM", "linux/amd64", "build", "platform default build"),
     Key("BUILD_MEMORY", "4g", "build", "buildx --memory"),
     Key("BUILD_CPU_PERIOD", "100000", "build", "buildx --cpu-period"),
     Key("BUILD_CPU_QUOTA", "200000", "build", "buildx --cpu-quota"),
-    Key("BUILD_NETRC", "~/.netrc", "build", "file netrc untuk secret build (kosong = tidak dipakai)"),
+    Key("BUILD_NETRC", "~/.netrc", "build", "file netrc untuk secret build; bila tidak ada, dibuat sementara dari GITHUB_USER/GITHUB_TOKEN"),
     Key("FE_REPO_MATCH", "*-fe-*,*-web-*", "build", "pola nama repo frontend (branch development → BRANCH=develop)"),
     Key("DOA_LOG_DIR", "", "runtime", "folder log build (kosong = ~/.doa/logs)"),
+    Key("DOA_LOG_STDOUT", "false", "runtime", "true = log build juga ditulis ke stdout (worker di container)"),
+    Key("DOA_API_URL", "", "api", "mode klien: URL `doa api` (mis. https://<gateway>/doa); bila diisi, "
+        "build/follow/status/list/quota lewat HTTP tanpa Temporal, worker, atau token lain"),
+    Key("DOA_API_TOKEN", "", "api", "mode klien: token Bearer untuk DOA_API_URL", secret=True),
+    Key("API_LISTEN", "0.0.0.0:8080", "api", "server: alamat listen `doa api`"),
+    Key("API_TOKENS", "", "api", "server: token yang diterima, format nama:token[,nama2:token2] (min 16 karakter)",
+        secret=True),
+    Key("API_ALLOWED_MODES", "cloud", "api", "server: mode build yang boleh diminta lewat API (cloud,local)"),
+    Key("TEMPORAL_SCAN_QUEUE", "devsecops", "devsecops", "task queue worker scan (`doa worker --role scan`)"),
+    Key("TRIVY_BIN", "trivy", "devsecops", "binary Trivy"),
+    Key("TRIVY_FS_SCANNERS", "vuln,secret,misconfig", "devsecops", "trivy fs --scanners"),
+    Key("SEMGREP_BIN", "semgrep", "devsecops", "binary Semgrep"),
+    Key("SEMGREP_CONFIG", "p/default", "devsecops", "semgrep scan --config"),
+    Key("SCAN_WORK_DIR", "", "devsecops", "folder kerja scan (kosong = ~/.doa/scans)"),
+    Key("GIT_SSH_KEY_FILE", "", "devsecops", "GIT_CONTEXT=ssh: file private key (disalin ke file 600 sementara)"),
+    Key("GIT_SSH_KNOWN_HOSTS", "", "devsecops", "GIT_CONTEXT=ssh: file known_hosts (StrictHostKeyChecking=yes)"),
+    Key("REPORT_REPO", "", "devsecops", "repo laporan org/nama (kosong = laporan tidak di-commit)"),
+    Key("REPORT_BRANCH", "main", "devsecops", "branch repo laporan"),
+    Key("REPORT_GIT_NAME", "doa-devsecops", "devsecops", "nama author commit laporan"),
+    Key("REPORT_GIT_EMAIL", "doa-devsecops@users.noreply.github.com", "devsecops", "email author commit laporan"),
+    Key("NOTIF_URL", "", "devsecops", "URL POST notifikasi JSON {title,message,repo,priority} (kosong = tanpa notif)"),
+    Key("SCAN_HOOK", "", "devsecops", "perintah setelah laporan (env DOA_SCAN_*; non-fatal), mis. sinkron CVE"),
+    Key("GITOPS_MAP_URL", "", "gitops", "URL dasar API PocketBase yang memuat collection mapping GitOps "
+        "(…/api/collections/<collection>/records); kosong = fitur gitops nonaktif"),
+    Key("GITOPS_MAP_COLLECTION", "gitops_map", "gitops", "nama collection mapping (src_repo, src_ref → "
+        "dest_gitops_repo, dest_gitops_branch, dest_yaml_path, update_mode)"),
+    Key("GITOPS_MAP_TTL", "60", "gitops", "detik cache mapping di memori"),
+    Key("GITOPS_ORG", "", "gitops", "org repo GitOps (kosong = GITHUB_ORG)"),
+    Key("GITOPS_DEAD_REPOS", "", "gitops", "repo GitOps yang tidak boleh dipakai lagi, pisahkan koma"),
+    Key("GITOPS_WRITE", "false", "gitops", "true = izinkan push/PR ke repo GitOps (worker & API); default mati"),
+    Key("GITOPS_TOKEN", "", "gitops", "token tulis repo GitOps (kosong = GITHUB_TOKEN); sebaiknya akun bot",
+        secret=True),
+    Key("GITOPS_GIT_NAME", "doa-gitops", "gitops", "nama committer commit GitOps"),
+    Key("GITOPS_GIT_EMAIL", "doa-gitops@users.noreply.github.com", "gitops", "email committer commit GitOps"),
 ]
+CLIENT_REQUIRED = ("DOA_API_URL", "DOA_API_TOKEN")
 KEY_NAMES = [k.name for k in KEYS]
 _BY_NAME = {k.name: k for k in KEYS}
 _overrides: dict[str, str] = {}
@@ -99,7 +139,10 @@ def set_overrides(pairs: list[str]) -> None:
 
 def read_file(path: Path | None = None) -> dict[str, str]:
     p = path or env_file()
-    if not p.is_file():
+    try:
+        if not p.is_file():
+            return {}
+    except OSError:                    # folder tidak bisa dibaca (mis. container read-only) = tidak ada file
         return {}
     return {k: (v or "") for k, v in dotenv_values(p).items() if k in _BY_NAME}
 
@@ -146,6 +189,8 @@ class Settings:
     github_org: str
     registry: str
     cloud_builder: str
+    build_mode: str
+    local_builder: str
     buildx_bin: str
     git_context: str
     platform: str
@@ -155,6 +200,32 @@ class Settings:
     netrc: str
     fe_repo_match: tuple[str, ...]
     log_dir: Path
+    log_stdout: bool = False
+    api_url: str = ""
+    api_listen: str = "0.0.0.0:8080"
+    api_allowed_modes: tuple[str, ...] = ("cloud",)
+    scan_queue: str = "devsecops"
+    trivy_bin: str = "trivy"
+    trivy_fs_scanners: str = "vuln,secret,misconfig"
+    semgrep_bin: str = "semgrep"
+    semgrep_config: str = "p/default"
+    scan_dir: Path = Path("/tmp/doa-scans")
+    git_ssh_key_file: str = ""
+    git_ssh_known_hosts: str = ""
+    report_repo: str = ""
+    report_branch: str = "main"
+    report_git_name: str = "doa-devsecops"
+    report_git_email: str = "doa-devsecops@users.noreply.github.com"
+    notif_url: str = ""
+    scan_hook: str = ""
+    gitops_map_url: str = ""
+    gitops_map_collection: str = "gitops_map"
+    gitops_map_ttl: float = 60.0
+    gitops_org: str = ""
+    gitops_dead_repos: tuple[str, ...] = ()
+    gitops_write: bool = False
+    gitops_git_name: str = "doa-gitops"
+    gitops_git_email: str = "doa-gitops@users.noreply.github.com"
 
 
 # Lokasi plugin buildx bawaan Docker Desktop / Docker Engine per OS (dicari setelah PATH).
@@ -193,6 +264,8 @@ def settings() -> Settings:
         github_org=v["GITHUB_ORG"],
         registry=v["DOCKERHUB_ORG"],
         cloud_builder=v["CLOUD_BUILDER"],
+        build_mode=(v["BUILD_MODE"] or "cloud").strip().lower(),
+        local_builder=v["LOCAL_BUILDER"] or "doa-local",
         buildx_bin=find_buildx(v["BUILDX_BIN"]),
         git_context=v["GIT_CONTEXT"],
         platform=v["BUILD_PLATFORM"],
@@ -202,7 +275,38 @@ def settings() -> Settings:
         netrc=str(Path(v["BUILD_NETRC"]).expanduser()) if v["BUILD_NETRC"] else "",
         fe_repo_match=tuple(p.strip() for p in v["FE_REPO_MATCH"].split(",") if p.strip()),
         log_dir=Path(v["DOA_LOG_DIR"]).expanduser() if v["DOA_LOG_DIR"] else home() / "logs",
+        log_stdout=_truthy(v["DOA_LOG_STDOUT"]),
+        api_url=v["DOA_API_URL"].strip(),
+        api_listen=v["API_LISTEN"] or "0.0.0.0:8080",
+        api_allowed_modes=tuple(m.strip().lower() for m in v["API_ALLOWED_MODES"].split(",") if m.strip())
+        or ("cloud",),
+        scan_queue=v["TEMPORAL_SCAN_QUEUE"] or "devsecops",
+        trivy_bin=v["TRIVY_BIN"] or "trivy",
+        trivy_fs_scanners=v["TRIVY_FS_SCANNERS"] or "vuln,secret,misconfig",
+        semgrep_bin=v["SEMGREP_BIN"] or "semgrep",
+        semgrep_config=v["SEMGREP_CONFIG"] or "p/default",
+        scan_dir=Path(v["SCAN_WORK_DIR"]).expanduser() if v["SCAN_WORK_DIR"] else home() / "scans",
+        git_ssh_key_file=v["GIT_SSH_KEY_FILE"],
+        git_ssh_known_hosts=v["GIT_SSH_KNOWN_HOSTS"],
+        report_repo=v["REPORT_REPO"].strip(),
+        report_branch=v["REPORT_BRANCH"] or "main",
+        report_git_name=v["REPORT_GIT_NAME"] or "doa-devsecops",
+        report_git_email=v["REPORT_GIT_EMAIL"] or "doa-devsecops@users.noreply.github.com",
+        notif_url=v["NOTIF_URL"].strip(),
+        scan_hook=v["SCAN_HOOK"].strip(),
+        gitops_map_url=v["GITOPS_MAP_URL"].strip().rstrip("/"),
+        gitops_map_collection=v["GITOPS_MAP_COLLECTION"].strip() or "gitops_map",
+        gitops_map_ttl=float(v["GITOPS_MAP_TTL"] or 60),
+        gitops_org=v["GITOPS_ORG"].strip() or v["GITHUB_ORG"].strip(),
+        gitops_dead_repos=tuple(r.strip() for r in v["GITOPS_DEAD_REPOS"].split(",") if r.strip()),
+        gitops_write=v["GITOPS_WRITE"].strip().lower() in ("1", "true", "yes", "on"),
+        gitops_git_name=v["GITOPS_GIT_NAME"].strip() or "doa-gitops",
+        gitops_git_email=v["GITOPS_GIT_EMAIL"].strip() or "doa-gitops@users.noreply.github.com",
     )
+
+
+def _truthy(v: str) -> bool:
+    return v.strip().lower() in ("1", "true", "yes", "on")
 
 
 # ───────────────────────── tulis ─────────────────────────
@@ -292,6 +396,11 @@ def migrate(sources: list[dict[str, str]], extra: dict[str, str] | None = None) 
     return write_env(merged)
 
 
-def missing_required(vals: dict[str, str] | None = None) -> list[str]:
+def missing_required(vals: dict[str, str] | None = None, *, client: bool = False, role: str = "build") -> list[str]:
+    """Key wajib yang kosong. client=True: mode klien hanya butuh DOA_API_URL + DOA_API_TOKEN.
+    role="scan": worker scan tidak memakai Docker Build Cloud, jadi CLOUD_BUILDER tidak wajib."""
     v = vals if vals is not None else values()
-    return [k.name for k in KEYS if k.required and not v.get(k.name)]
+    if client:
+        return [k for k in CLIENT_REQUIRED if not v.get(k)]
+    skip = {"CLOUD_BUILDER"} if role == "scan" else set()
+    return [k.name for k in KEYS if k.required and k.name not in skip and not v.get(k.name)]

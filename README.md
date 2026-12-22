@@ -3,7 +3,8 @@
 `doa` adalah CLI untuk **build & release image container lewat Temporal workflow**.
 Versi awal menggantikan perintah build `bq` (build-q) `bq <repo> <ref> --remote --cloud [--rebuild]`:
 hasil image dan argumen buildx sama, tetapi build berjalan **async**, **durable**, dan bisa
-diikuti dari mana saja memakai **workflow id**.
+diikuti dari mana saja memakai **workflow id**. Sejak 0.3.0 doa juga menjalankan **DevSecOps scan**
+(Trivy fs + image, Semgrep → laporan Markdown, notifikasi, hook) sebagai workflow terpisah.
 
 - Konfigurasi **inline satu file**: `~/.doa/.env` (chmod 600), override sekali jalan `doa -c KEY=VALUE …`
 - **Migrasi** dari bq: `doa config migrate --from-bq`
@@ -15,6 +16,19 @@ Dokumentasi:
   untuk macOS, Windows, dan Linux.
 - Spesifikasi produk: [docs/PRD.md](docs/PRD.md).
 - Rincian proses `doa build` beserta diagram workflow: [docs/PRD-build.md](docs/PRD-build.md).
+- Worker & API di Kubernetes, plus CLI mode klien (cukup `DOA_API_URL` + `DOA_API_TOKEN`):
+  [docs/DEPLOY.md](docs/DEPLOY.md).
+- Mode aman build (kredensial hanya BuildKit secret, tidak pernah build-arg) dan migrasi Dockerfile:
+  [docs/SECURITY.md](docs/SECURITY.md).
+- DevSecOps scan (`doa scan`, `doa build --scan`, `/v1/scans`) beserta diagram:
+  [docs/PRD-devsecops.md](docs/PRD-devsecops.md).
+
+### Dua cara memakai doa
+
+| Mode | Yang dibutuhkan di laptop | Cocok untuk |
+|---|---|---|
+| **Klien** (`DOA_API_URL` diisi) | `doa` + token API | pengguna sehari-hari; worker & kredensial ada di cluster |
+| **Langsung** (default) | Temporal (`doa tunnel`), token GitHub/Docker Hub, buildx; worker sendiri bila perlu | admin, pengembangan doa |
 
 ## Instalasi
 
@@ -48,10 +62,22 @@ doa tunnel                                      # bila frontend Temporal hanya C
 doa worker                                      # worker task queue build-release
 
 doa build api-gateway develop --rebuild         # async → cetak workflow id
+doa build api-gateway develop --local           # build di worker (tanpa kuota Build Cloud), lalu push
 doa follow build-api-gateway-9b838f4            # langkah + log buildx sampai selesai
 doa status build-api-gateway-9b838f4            # JSON: progress + heartbeat
 doa list                                        # build terakhir
+doa quota                                       # perkiraan pemakaian & kuota Docker Build Cloud
 doa -c BUILD_MEMORY=8g build api-gateway v1.2.3 # override inline sekali jalan
+
+doa scan api-gateway develop --follow           # DevSecOps: trivy fs + image, semgrep → laporan
+doa build api-gateway develop --scan            # build lalu scan (child workflow, async)
+doa scans                                       # scan terakhir
+doa worker --role scan                          # worker DevSecOps (butuh trivy, semgrep, git)
+
+doa gitops resolve api-gateway v1.2.3           # repo GitOps, branch, file manifest, mode PR/push
+doa gitops deploy api-gateway v1.2.3 --dry-run  # rencana update tag + diff (read-only)
+doa gitops deploy api-gateway v1.2.3 --follow   # push/PR sungguhan (GITOPS_WRITE=true; tidak pernah merge)
+doa build api-gateway develop --deploy          # build lalu update tag di repo GitOps (child async)
 ```
 
 Contoh `follow`:
@@ -79,6 +105,30 @@ Contoh `follow`:
 
 Workflow id `build-<repo>-<tag>`: selama berjalan, permintaan yang sama menempel ke run yang
 ada (tidak ada build ganda ke tag yang sama). Setiap eksekusi punya `run_id` unik.
+
+## Alur DevSecOpsWorkflow
+
+| Langkah | Isi | Bila gagal |
+|---|---|---|
+| `resolve_scan` | sha ref, env + tag (aturan sama dengan pipeline DevSecOps lama), image `<org>/<repo>:<tag>`; master/main dilewati kecuali `--force` | workflow gagal |
+| `scan_source` | clone commit (depth 1), `trivy fs` (vuln, secret, misconfig), `semgrep` (`p/default`) | dicatat, lanjut |
+| `scan_image` | `trivy image` (vuln), 6 percobaan berjarak 10 detik | lanjut tanpa image scan |
+| `publish_report` | `<repo>/<env>/latest.md` + `history/` + raw JSON di `REPORT_REPO`, notifikasi `NOTIF_URL`, `SCAN_HOOK` | dicatat |
+| gerbang | `--fail-on CRITICAL\|HIGH` → workflow gagal bila ada temuan di atas ambang (laporan tetap terbit) | — |
+
+Workflow id `scan-<repo>-<tag>`. Rincian, diagram, dan hasil uji: [docs/PRD-devsecops.md](docs/PRD-devsecops.md).
+
+## GitOps
+
+Lokasi manifest deploy dibaca dari collection mapping PocketBase (`GITOPS_MAP_URL`, `GITOPS_MAP_COLLECTION`).
+`doa gitops deploy --dry-run` menghitung rencana: `would-push`, `would-pr`, `pr-exists`, `no-change`, atau masalah
+(`no-route`, `not-found`, `no-match`, `image-missing`, `downgrade` → exit 1). Tag semver lebih lama dari yang
+sedang dipakai ditolak kecuali `--allow-downgrade`.
+
+Tanpa `--dry-run`, `GitopsWorkflow` menulis: push langsung (mode direct) atau branch + PR (mode pr, selalu untuk
+main/master), dengan blob sha agar tidak menimpa perubahan orang lain. Penulisan hanya aktif bila
+`GITOPS_WRITE=true` di worker dan API; token tulis `GITOPS_TOKEN` (akun bot, kosong = `GITHUB_TOKEN`).
+doa tidak pernah me-merge PR. Rincian dan hasil uji: [docs/PRD-gitops.md](docs/PRD-gitops.md).
 
 ## Pengembangan
 

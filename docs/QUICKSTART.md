@@ -46,6 +46,19 @@ flowchart LR
   laptop Anda atau di server bersama tim.
 - **Kredensial** (token) disimpan hanya di satu file di komputer Anda: `~/.doa/.env`.
 
+> **Jalan pintas: mode klien.** Bila tim Anda sudah menjalankan worker dan API doa di server
+> ([DEPLOY.md](DEPLOY.md)), Anda cukup memasang doa (Langkah 1–2), lalu minta **URL API** dan
+> **token API** ke admin:
+>
+> ```bash
+> doa config set DOA_API_URL=https://<alamat-dari-admin>/doa
+> doa config set DOA_API_TOKEN          # tempel token, tidak terlihat di layar
+> doa doctor
+> doa build <repo> <branch-atau-tag> --follow
+> ```
+>
+> Langkah 3–6 (token GitHub/Docker Hub, tunnel, worker) tidak diperlukan.
+
 ## 2. Yang perlu disiapkan
 
 ### Akun
@@ -121,6 +134,7 @@ Yang dipasang:
 
 - **Docker** (Docker Desktop atau Docker Engine): menyediakan perintah `docker` dan plugin
   `buildx` versi **0.37 atau lebih baru**, yang punya *driver cloud* untuk Docker Build Cloud.
+  Bila ingin build di mesin sendiri (`--local`), Docker juga harus dalam keadaan berjalan.
 - **uv**: pemasang program Python. uv juga mengunduh Python 3.11+ sendiri bila belum ada, jadi
   Anda tidak perlu memasang Python terpisah.
 - **kubectl**: hanya untuk **Cara B**.
@@ -236,7 +250,7 @@ Tutup terminal, buka lagi, lalu cek:
 doa --version
 ```
 
-Hasilnya harus seperti `doa 0.1.0`.
+Hasilnya harus seperti `doa 0.2.1`.
 
 ## 5. Langkah 3 — buat token
 
@@ -429,14 +443,21 @@ Hal yang perlu diketahui:
 |---|---|
 | Build branch / tag | `doa build REPO REF` |
 | Build ulang walau tag sudah ada | `doa build REPO REF --rebuild` |
+| Build di mesin worker, tanpa kuota Build Cloud | `doa build REPO REF --local` |
 | Langsung ikuti progres | tambahkan `--follow` |
-| Tambah build-arg | `--build-arg KEY=VALUE` (jangan untuk rahasia) |
+| Tambah build-arg | `--build-arg KEY=VALUE` (nama mirip kredensial ditolak, lihat [SECURITY.md](SECURITY.md)) |
 | Ikuti build yang berjalan | `doa follow WORKFLOW_ID` |
 | Status sekali lihat (JSON) | `doa status WORKFLOW_ID` |
 | 10 build terakhir | `doa list` |
 | Lihat / ubah pengaturan | `doa config show` · `doa config set KEY=VALUE` |
 | Ubah nilai untuk satu perintah saja | `doa -c BUILD_MEMORY=8g build …` |
 | Cek kesiapan | `doa doctor` |
+| Perkiraan pemakaian & kuota Docker Build Cloud | `doa quota` |
+| DevSecOps scan (Trivy + Semgrep) sebuah branch / tag | `doa scan REPO REF --follow` |
+| Build lalu langsung scan | `doa build REPO REF --scan --follow` |
+| Hanya sebagian scanner | `doa scan REPO REF --only trivy-fs,semgrep` |
+| Gagal (exit 1) bila ada temuan CRITICAL | `doa scan REPO REF --fail-on CRITICAL --follow` |
+| 10 scan terakhir | `doa scans` |
 
 Log build lengkap tersimpan di `~/.doa/logs/<workflow_id>/` pada komputer yang menjalankan worker.
 
@@ -471,9 +492,19 @@ Setelah menghapus, cabut juga token yang tidak dipakai lagi di halaman token Git
 | Build diam di status RUNNING tanpa langkah | tidak ada worker yang aktif pada antrean | jalankan `doa worker`, atau cek `TEMPORAL_TASK_QUEUE` sama dengan worker |
 | `docker login Docker Hub gagal` | token Docker Hub salah/kedaluwarsa | buat token baru, `doa config set DOCKERHUB_TOKEN` |
 | `gagal membuat builder cloud` | akun tidak punya akses ke builder organisasi | minta admin menambahkan Anda ke organisasi Docker / Build Cloud |
+| `QuotaExceeded` / `kuota Docker Build Cloud habis` | menit build bulan ini sudah habis | jalankan `doa quota` untuk ringkasan dan link dashboard; isi ulang menit atau tunggu reset bulanan, lalu build lagi, atau build di worker dengan `--local` |
+| `gagal membuat builder lokal doa-local` | Docker belum berjalan di mesin worker | jalankan Docker Desktop / OrbStack / Docker Engine; cek baris Docker daemon di `doa doctor` |
 | `buildx exit 1` | error di Dockerfile atau kode aplikasi | baca log di `~/.doa/logs/…`; perbaiki repo, jalankan lagi |
 | Simbol ✔/✖ tampil sebagai kotak (Windows) | terminal lama | pakai Windows Terminal |
 | `HTTP 404` saat `doa build` | nama repo atau branch/tag salah, atau token tak punya akses | cek ejaan; pastikan token bisa membaca repo |
+| `HTTP 404: 404 page not found` untuk **semua** perintah (`doa list`, `doa quota`, `doa build`) | route doa hilang di API gateway (config gateway diganti versi tanpa `/doa/*`) | cek `curl <DOA_API_URL>/healthz` (harus 200); minta admin memasang ulang route doa di gateway |
+| `vite-api-url: ERROR … IMAGE_TAG/VERSION/.ref bukan tag rilis` (atau Dockerfile lain yang butuh tag) | Dockerfile membaca tag rilis dari `IMAGE_TAG`; worker < 0.3.2 tidak mengirimnya | perbarui worker ke ≥ 0.3.2, atau tambahkan `--build-arg IMAGE_TAG=<tag>` |
+| `awk: /root/.netrc: No such file or directory` | Dockerfile memakai `--mount=type=secret,id=netrc`; worker < 0.3.3 tanpa file `BUILD_NETRC` tidak mengirim secret itu | perbarui worker ke ≥ 0.3.3, atau isi `BUILD_NETRC` dengan file netrc yang ada |
+| `failed to initialize builder … DeadlineExceeded` | gangguan sesaat koneksi ke Docker Build Cloud | jalankan build lagi |
+| Scan diam di RUNNING tanpa langkah | tidak ada worker scan pada `TEMPORAL_SCAN_QUEUE` | minta admin memeriksa worker scan, atau jalankan `doa worker --role scan` (butuh trivy, semgrep) |
+| `⏭ master/main tidak di-scan` | branch rilis dipindai lewat tag `v*` | scan tag-nya, atau tambahkan `--force` |
+| Langkah `scan_image` gagal, laporan menulis "_scan tidak tersedia_" untuk image | image `<org>/<repo>:<tag>` belum ada di registry | build dulu (`doa build REPO REF --scan`), lalu scan ulang |
+| `gerbang fail_on=CRITICAL gagal` | ada temuan di atas ambang | laporan tetap terbit; perbaiki dependensi / base image lalu scan ulang |
 
 Masih buntu? Jalankan `doa doctor`, lalu kirim hasilnya ke tim DevOps. Hasil `doa doctor` dan
 `doa config show` aman dibagikan karena token sudah disamarkan.
