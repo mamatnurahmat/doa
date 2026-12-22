@@ -68,6 +68,12 @@ def test_counts_summary_and_gate():
     assert scan.evaluate_gate("CRITICAL", summ) == {"fail_on": "CRITICAL", "passed": False,
                                                     "hits": {"source.CRITICAL": 1}}
     assert scan.evaluate_gate("HIGH", {"image": {"HIGH": 2}, "source": None})["hits"] == {"image.HIGH": 2}
+    # gagal-tertutup: trivy-image diminta tetapi tidak menghasilkan data → gerbang gagal walau 0 temuan
+    g = scan.evaluate_gate("CRITICAL", {"image": None, "source": {"CRITICAL": 0}}, ["trivy-fs", "trivy-image"])
+    assert g["passed"] is False and g["missing"] == ["trivy-image"] and g["hits"] == {}
+    g = scan.evaluate_gate("CRITICAL", {"image": None, "source": None}, ["trivy-fs", "trivy-image", "semgrep"])
+    assert g["missing"] == ["trivy-image", "trivy-fs"]
+    assert scan.evaluate_gate("CRITICAL", {"image": None, "source": {"CRITICAL": 0}}, ["trivy-fs"])["passed"] is True
 
 
 def test_report_and_notif_follow_pipeline_format():

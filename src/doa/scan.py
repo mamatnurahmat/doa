@@ -101,15 +101,26 @@ def summarize(parts: list[ScanPart]) -> dict:
     return {"image": counts("trivy-image"), "source": counts("trivy-fs"), "sast": counts("semgrep")}
 
 
-def evaluate_gate(fail_on: str, summary: dict) -> dict:
-    """fail_on CRITICAL: ada CRITICAL di image/source → gagal. HIGH: CRITICAL atau HIGH → gagal."""
+GATED = (("image", "trivy-image"), ("source", "trivy-fs"))
+
+
+def evaluate_gate(fail_on: str, summary: dict, scanners: list[str] | None = None) -> dict:
+    """fail_on CRITICAL: ada CRITICAL di image/source → gagal. HIGH: CRITICAL atau HIGH → gagal.
+
+    Gagal-tertutup: scanner trivy yang diminta (`scanners`) tetapi gagal/tidak menghasilkan data juga
+    menggagalkan gerbang — hasil yang tidak ada tidak boleh dihitung sebagai 0 temuan.
+    """
     if not fail_on:
         return {}
     levels = ("CRITICAL",) if fail_on == "CRITICAL" else ("CRITICAL", "HIGH")
     found = {f"{part}.{lv}": (summary.get(part) or {}).get(lv, 0)
              for part in ("image", "source") for lv in levels}
     hits = {k: v for k, v in found.items() if v}
-    return {"fail_on": fail_on, "passed": not hits, "hits": hits}
+    missing = [name for part, name in GATED if scanners is not None and name in scanners and summary.get(part) is None]
+    out = {"fail_on": fail_on, "passed": not hits and not missing, "hits": hits}
+    if missing:
+        out["missing"] = missing
+    return out
 
 
 # ───────────────────────── laporan Markdown (format pipeline devsecops) ─────────────────────────

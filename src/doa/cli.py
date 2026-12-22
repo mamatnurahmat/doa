@@ -12,6 +12,9 @@ Konfigurasi: ~/.doa/.env (inline, satu file) · override sekali jalan: doa -c KE
   doa list                                 build terakhir
   doa quota [--days N]                     perkiraan pemakaian & kuota Docker Build Cloud
   doa api [--listen HOST:PORT]             server HTTP untuk CLI mode klien (dijalankan di cluster)
+  doa pipeline run <repo> <ref> [--follow] pipeline end-to-end native Temporal:
+                                           checkout → build → push → scan → gitops
+  doa pipeline list|status|retry|cancel    daftar / status per stage / ulangi / batalkan (id pipe-…)
 
 Mode klien: isi DOA_API_URL + DOA_API_TOKEN → build/follow/status/list/quota lewat HTTP saja
 (tanpa Temporal, tunnel, worker, buildx, atau token GitHub/Docker Hub di mesin ini).
@@ -263,13 +266,23 @@ async def follow(wf_id: str, interval: float = 3.0, chain: bool = True) -> None:
     log_pos: dict[str, int] = {}
     prev_tail: list[str] = []
     last_step = ""
+    pipe = wf_id.startswith("pipe-")
+    icons = {"running": "▶", "done": "✔", "failed": "✖", "skipped": "⏭", "cancelled": "⊘"}
     while True:
         st = await fetch()
         for i, step in enumerate((st.get("progress") or {}).get("steps", [])):
             if (i, step["state"]) not in printed:
                 printed.add((i, step["state"]))
-                icon = {"running": "▶", "done": "✔", "failed": "✖"}.get(step["state"], "•")
+                icon = icons.get(step["state"], "•")
                 print(f"[{_ts()}] {icon} {step['step']:<15} {step['state']:<8} {step.get('note', '')}", flush=True)
+        child = st.get("child") or {}
+        for i, step in enumerate((child.get("progress") or {}).get("steps", [])):   # pipeline: langkah child aktif
+            if (child["workflow_id"], i, step["state"]) not in printed:
+                printed.add((child["workflow_id"], i, step["state"]))
+                icon = icons.get(step["state"], "•")
+                print(f"[{_ts()}]   {icon} {step['step']:<13} {step['state']:<8} {step.get('note', '')}", flush=True)
+        if child.get("heartbeat") and not st.get("heartbeat"):
+            st = {**st, "heartbeat": child["heartbeat"]}
         log = s.log_dir / wf_id / f"{st['run_id']}.log"
         if not api and log.exists():               # worker di mesin yang sama → log lengkap
             with log.open(encoding="utf-8", errors="replace") as f:
@@ -292,6 +305,11 @@ async def follow(wf_id: str, interval: float = 3.0, chain: bool = True) -> None:
         await asyncio.sleep(interval)
 
     print(f"\n[{_ts()}] status workflow: {st['status']}")
+    if pipe:
+        _print_pipeline(st)
+        if st.get("result"):
+            return
+        sys.exit(1)
     if st.get("result"):
         print(json.dumps(st["result"], indent=2, ensure_ascii=False))
         res = st["result"] if isinstance(st["result"], dict) else {}
@@ -319,6 +337,25 @@ async def follow(wf_id: str, interval: float = 3.0, chain: bool = True) -> None:
     elif "gerbang fail_on" in err["message"]:
         print("   Scan selesai dan laporan sudah diterbitkan; gerbang menolak karena temuan di atas ambang.")
     sys.exit(1)
+
+
+def _print_pipeline(st: dict) -> None:
+    """Ringkasan per stage + tautan penting (laporan scan, PR/commit GitOps)."""
+    from .pipeline import STAGE_ICON
+
+    prog = st.get("progress") or {}
+    print(f"   image : {prog.get('image') or '-'}  ({(prog.get('sha') or '')[:7] or '-'})")
+    for s in prog.get("stages") or []:
+        meta = s.get("meta") or {}
+        link = meta.get("url") or ""
+        child = f"  [{s['workflow_id']}]" if s.get("workflow_id") else ""
+        print(f"   {STAGE_ICON.get(s['status'], '•')} {s['stage']:<9} {s['status']:<10} {s.get('note', '')}"
+              f"{child}" + (f"\n{'':>26}{link}" if link and link not in s.get("note", "") else ""))
+    for w in prog.get("warnings") or []:
+        print(f"⚠ {w}")
+    if st.get("error"):
+        print(f"❌ {st['error']['message']}")
+        print(f"   ulangi (commit yang sama): doa pipeline retry {st['workflow_id']}")
 
 
 async def cmd_follow(a: argparse.Namespace) -> None:
@@ -465,6 +502,93 @@ async def cmd_gitops(a: argparse.Namespace) -> None:
         sys.exit(1)
 
 
+# ───────────────────────── pipeline end-to-end ─────────────────────────
+def _pipeline_started(info: dict) -> None:
+    deploy = {"write": "tulis ke repo GitOps (push/PR, tanpa merge)", "plan": "rencana saja (GITOPS_WRITE mati)",
+              "off": "tidak (--no-deploy)"}.get(info.get("deploy_mode", ""), info.get("deploy_mode", ""))
+    if info["started"]:
+        print(f"🚀 Pipeline dimulai (async): {info['image']}  ({info['repo']}@{info['ref']} {info['sha'][:7]})"
+              + (f" · ulang dari run {info['retry_of']}" if info.get("retry_of") else ""))
+    else:
+        print(f"⏳ Pipeline {info['repo']}@{info['ref']} {info['sha'][:7]} sedang berjalan — tidak membuat run ganda.")
+    print(f"   stage       : checkout → build → push → {'scan' if info.get('scan') else '(scan dilewati)'} → gitops")
+    print(f"   gitops      : {deploy}")
+    for w in info.get("warnings") or []:
+        print(f"⚠ {w}")
+    print(f"   workflow_id = {info['workflow_id']}\n   run_id      = {info['run_id']}\n"
+          f"   ikuti       : doa follow {info['workflow_id']}")
+
+
+async def cmd_pipeline(a: argparse.Namespace) -> None:
+    from .models import PipelineRequest
+
+    api = _api()
+    pc = getattr(a, "pcmd", None) or "list"
+    if pc == "run":
+        s = settings()
+        mode = "local" if a.local else "cloud" if a.cloud else s.build_mode
+        req = PipelineRequest(repo=a.repo, ref=a.ref, scan=not a.no_scan, deploy=not a.no_deploy,
+                              fail_on=(a.fail_on or "").upper(), force_scan=a.force_scan, rebuild=a.rebuild,
+                              mode=mode, platform=a.platform or s.platform, build_args=a.build_arg or [],
+                              expect_sha=(a.sha or "").lower(), source="manual", requested_by=getpass.getuser())
+        from .service import validate_pipeline
+
+        validate_pipeline(req)
+        if api:
+            payload = {k: v for k, v in dataclasses.asdict(req).items()
+                       if k not in ("gitops_write", "scan_queue", "skip", "source", "expect_sha")}
+            info = await asyncio.to_thread(api.start_pipeline, {**payload, "sha": req.expect_sha})
+        else:
+            from .service import start_pipeline
+
+            info = await start_pipeline(await connect(), req)
+        _pipeline_started(info)
+        if a.follow:
+            await follow(info["workflow_id"])
+    elif pc == "retry":
+        if api:
+            info = await asyncio.to_thread(api.retry_pipeline, a.workflow_id, getpass.getuser())
+        else:
+            from .service import retry_pipeline
+
+            info = await retry_pipeline(await connect(), a.workflow_id, getpass.getuser())
+        _pipeline_started(info)
+        if info.get("skip"):
+            print(f"   dilewati    : {', '.join(info['skip'])} (sudah sukses di run sebelumnya)")
+        if a.follow:
+            await follow(info["workflow_id"])
+    elif pc == "cancel":
+        if api:
+            info = await asyncio.to_thread(api.cancel_pipeline, a.workflow_id)
+        else:
+            from .service import cancel_pipeline
+
+            info = await cancel_pipeline(await connect(), a.workflow_id)
+        print(f"⊘ pembatalan diminta: {info['workflow_id']} (child build/scan/gitops ikut dibatalkan)")
+    elif pc == "status":
+        fetch = (await _status_fetcher(a.workflow_id))[1]
+        st = await fetch()
+        if a.json:
+            print(json.dumps(st, indent=2, ensure_ascii=False, default=str))
+        else:
+            print(f"{st['workflow_id']} · {st['status']}")
+            _print_pipeline(st)
+    else:
+        limit, repo = getattr(a, "limit", 10), getattr(a, "repo", "") or ""
+        if api:
+            rows = await asyncio.to_thread(api.list_pipelines, limit, repo)
+        else:
+            from .service import list_pipelines
+
+            rows = await list_pipelines(await connect(), limit, repo)
+        for r in rows:
+            dur = f"{r['duration_s']}s" if r.get("duration_s") is not None else "…"
+            print(f"{_local_time(r['start'])} {r['status']:<10} {dur:>6}  {r['workflow_id']}  "
+                  f"{r.get('stages') or ''}  {r.get('requested_by') or ''}")
+        if not rows:
+            print("(belum ada pipeline)")
+
+
 # ───────────────────────── quota ─────────────────────────
 async def cmd_quota(a: argparse.Namespace) -> None:
     api = _api()
@@ -478,13 +602,18 @@ async def cmd_quota(a: argparse.Namespace) -> None:
 
 
 # ───────────────────────── worker / tunnel ─────────────────────────
+# Pembatalan sampai ke activity lewat respons heartbeat. Default SDK men-throttle heartbeat sampai 60 dtk
+# (0,8 × heartbeat_timeout), sehingga build yang dibatalkan bisa terus berjalan dan mem-push image.
+HEARTBEAT_THROTTLE = timedelta(seconds=5)
+
+
 async def cmd_worker(a: argparse.Namespace) -> None:
     from temporalio.worker import Worker
 
     from . import scan
     from .activities import ALL
-    from .gitops import gitops_update
-    from .workflows import BuildWorkflow, DevSecOpsWorkflow, GitopsWorkflow
+    from .gitops import gitops_plan, gitops_update
+    from .workflows import BuildWorkflow, DevSecOpsWorkflow, GitopsWorkflow, PipelineWorkflow
 
     s = settings()
     miss = config.missing_required(role=a.role)
@@ -494,9 +623,11 @@ async def cmd_worker(a: argparse.Namespace) -> None:
     if a.role == "scan":       # worker scan: Trivy + Semgrep, queue terpisah agar scan berat tidak menahan build
         queue, wfs, acts = s.scan_queue, [DevSecOpsWorkflow], scan.ALL
     else:
-        queue, wfs, acts = s.task_queue, [BuildWorkflow, GitopsWorkflow], [*ALL, gitops_update]
+        queue, wfs, acts = (s.task_queue, [BuildWorkflow, GitopsWorkflow, PipelineWorkflow],
+                            [*ALL, gitops_update, gitops_plan])
     w = Worker(client, task_queue=queue, workflows=wfs, activities=acts,
-               max_concurrent_activities=a.concurrency, graceful_shutdown_timeout=timedelta(seconds=a.grace))
+               max_concurrent_activities=a.concurrency, graceful_shutdown_timeout=timedelta(seconds=a.grace),
+               max_heartbeat_throttle_interval=HEARTBEAT_THROTTLE)
     # SIGTERM (rollout/restart pod): berhenti mengambil tugas baru, tunggu build berjalan maks --grace detik.
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGTERM, signal.SIGINT):
@@ -577,7 +708,7 @@ def build_parser() -> argparse.ArgumentParser:
     scs = sub.add_parser("scans", help="DevSecOps scan terakhir")
     scs.add_argument("--limit", type=int, default=10)
 
-    f = sub.add_parser("follow", help="ikuti progres build / scan")
+    f = sub.add_parser("follow", help="ikuti progres build / scan / gitops / pipeline")
     f.add_argument("workflow_id")
     f.add_argument("--interval", type=float, default=3.0)
 
@@ -590,7 +721,8 @@ def build_parser() -> argparse.ArgumentParser:
     w = sub.add_parser("worker", help="jalankan worker")
     w.add_argument("--concurrency", type=int, default=4)
     w.add_argument("--role", choices=["build", "scan"], default="build",
-                   help="build = BuildWorkflow (TEMPORAL_TASK_QUEUE); scan = DevSecOpsWorkflow (TEMPORAL_SCAN_QUEUE)")
+                   help="build = Build/Gitops/PipelineWorkflow (TEMPORAL_TASK_QUEUE); "
+                        "scan = DevSecOpsWorkflow (TEMPORAL_SCAN_QUEUE)")
     w.add_argument("--grace", type=int, default=0,
                    help="detik menunggu build berjalan saat SIGTERM sebelum dibatalkan (pod: 600)")
 
@@ -609,6 +741,41 @@ def build_parser() -> argparse.ArgumentParser:
     gd.add_argument("--follow", action="store_true", help="ikuti workflow update sampai selesai (tanpa --dry-run)")
     gd.add_argument("--allow-downgrade", action="store_true",
                     help="izinkan tag semver lebih lama dari yang sedang dipakai (default ditolak)")
+
+    pl = sub.add_parser("pipeline", help="pipeline end-to-end native Temporal (checkout → build → push → scan → gitops)")
+    psub = pl.add_subparsers(dest="pcmd", required=True)
+    pr = psub.add_parser("run", help="mulai pipeline untuk REPO REF (async)")
+    pr.add_argument("repo", help="nama repo (org dari GITHUB_ORG) atau org/repo")
+    pr.add_argument("ref", help="branch atau tag")
+    pr.add_argument("--no-scan", action="store_true", help="lewati DevSecOps scan")
+    pr.add_argument("--no-deploy", action="store_true", help="lewati stage gitops")
+    pr.add_argument("--fail-on", choices=["CRITICAL", "HIGH", "critical", "high"],
+                    help="gerbang scan: tunggu scan, gagal sebelum gitops bila ada temuan di atas ambang")
+    pr.add_argument("--force-scan", action="store_true", help="scan juga main/master (default dilewati)")
+    pr.add_argument("--rebuild", action="store_true", help="paksa build walau image sudah ada")
+    pr.add_argument("--platform", help="default BUILD_PLATFORM")
+    pr.add_argument("--build-arg", action="append", metavar="KEY=VALUE", help="sama dengan doa build")
+    pr.add_argument("--sha", help="sha commit yang diharapkan (peringatan bila ref sudah bergeser)")
+    pr.add_argument("--follow", action="store_true", help="langsung ikuti progres per stage")
+    pm = pr.add_mutually_exclusive_group()
+    pm.add_argument("--local", action="store_true", help="build di mesin worker (tanpa kuota Build Cloud)")
+    pm.add_argument("--cloud", action="store_true", help="paksa Docker Build Cloud")
+    pls = psub.add_parser("list", help="pipeline terakhir")
+    for x in (pls,):
+        x.add_argument("--limit", type=int, default=10)
+        x.add_argument("--repo", help="filter repo")
+    pst = psub.add_parser("status", help="status per stage")
+    pst.add_argument("workflow_id")
+    pst.add_argument("--json", action="store_true")
+    prt = psub.add_parser("retry", help="ulangi pipeline commit yang sama (scan yang sukses tidak diulang)")
+    prt.add_argument("workflow_id")
+    prt.add_argument("--follow", action="store_true")
+    pcn = psub.add_parser("cancel", help="batalkan pipeline yang berjalan")
+    pcn.add_argument("workflow_id")
+
+    pls2 = sub.add_parser("pipelines", help="pipeline terakhir (= doa pipeline list)")
+    pls2.add_argument("--limit", type=int, default=10)
+    pls2.add_argument("--repo", help="filter repo")
 
     qt = sub.add_parser("quota", help="perkiraan pemakaian & kuota Docker Build Cloud")
     qt.add_argument("--days", type=int, default=7, help="jendela waktu (default 7 = retensi Temporal)")
@@ -637,7 +804,7 @@ def main(argv: list[str] | None = None) -> None:
             return
         fn = {"doctor": cmd_doctor, "build": cmd_build, "follow": cmd_follow, "status": cmd_status,
               "list": cmd_list, "worker": cmd_worker, "quota": cmd_quota, "scan": cmd_scan,
-              "scans": cmd_scans, "gitops": cmd_gitops}[a.cmd]
+              "scans": cmd_scans, "gitops": cmd_gitops, "pipeline": cmd_pipeline, "pipelines": cmd_pipeline}[a.cmd]
         asyncio.run(fn(a))
     except (ConfigError, RequestError, ApiError) as e:
         sys.exit(f"❌ {e}")

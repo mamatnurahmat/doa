@@ -481,3 +481,17 @@ if activity is not None:
                 raise ApplicationError(f"GitHub menolak: {e}", type="GitopsGitHubRejected",
                                        non_retryable=True) from None
             raise
+
+    @activity.defn
+    async def gitops_plan(req: GitopsRequest) -> GitopsResult:
+        """Activity: rencana update (dry-run, tanpa menulis). Dipakai stage gitops pipeline: menentukan
+        apakah ref di-deploy (no-route → stage dilewati) dan, saat GITOPS_WRITE mati, sebagai hasil stage."""
+        import asyncio
+
+        from .config import settings
+
+        try:
+            return to_result(await asyncio.to_thread(dry_run, settings(), req.repo, req.ref, req.tag,
+                                                     req.allow_downgrade))
+        except (GitopsRequestError, ConfigError) as e:
+            raise ApplicationError(str(e), type=type(e).__name__, non_retryable=True) from None

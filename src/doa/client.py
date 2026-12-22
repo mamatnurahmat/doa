@@ -55,7 +55,8 @@ class ApiClient:
 
     def status(self, workflow_id: str) -> dict:
         kind = ("scans" if workflow_id.startswith("scan-") else
-                "gitops" if workflow_id.startswith("gitops-") else "builds")
+                "gitops" if workflow_id.startswith("gitops-") else
+                "pipelines" if workflow_id.startswith("pipe-") else "builds")
         return self.call("GET", f"/v1/{kind}/{urllib.parse.quote(workflow_id, safe='')}")
 
     def start_scan(self, payload: dict) -> dict:
@@ -81,3 +82,16 @@ class ApiClient:
 
     def quota(self, days: int = 7) -> dict:
         return self.call("GET", "/v1/quota", query={"days": days})
+
+    def start_pipeline(self, payload: dict) -> dict:
+        return self.call("POST", "/v1/pipelines", payload)
+
+    def list_pipelines(self, limit: int = 10, repo: str = "") -> list[dict]:
+        return self.call("GET", "/v1/pipelines", query={"limit": limit, **({"repo": repo} if repo else {})})
+
+    def retry_pipeline(self, workflow_id: str, requested_by: str = "") -> dict:
+        return self.call("POST", f"/v1/pipelines/{urllib.parse.quote(workflow_id, safe='')}/retry",
+                         {"requested_by": requested_by})
+
+    def cancel_pipeline(self, workflow_id: str) -> dict:
+        return self.call("POST", f"/v1/pipelines/{urllib.parse.quote(workflow_id, safe='')}/cancel", {})

@@ -174,3 +174,45 @@ class GitopsResult:
     commit_url: str = ""
     branch: str = ""                # branch PR yang dibuat doa
     pr: dict | None = None          # {number, url, title} PR baru atau PR yang sudah ada
+
+
+# ───────────────────────── Pipeline end-to-end ─────────────────────────
+# Stage sama dengan pipeline CI/CD yang ada (nama & urutan): checkout → build → push → scan → gitops.
+PIPELINE_STAGES = (("checkout", "ci"), ("build", "ci"), ("push", "ci"), ("scan", "ci"), ("gitops", "cd"))
+PIPELINE_SOURCES = ("manual", "api", "hook", "retry")
+
+
+@dataclass
+class PipelineRequest:
+    repo: str
+    ref: str
+    scan: bool = True               # DevSecOps scan (child, paralel dengan gitops; non-fatal tanpa fail_on)
+    deploy: bool = True             # stage gitops: tulis (GITOPS_WRITE=true) atau hanya rencana
+    fail_on: str = ""               # gerbang scan: "" | CRITICAL | HIGH (scan ditunggu sebelum gitops)
+    force_scan: bool = False        # scan juga main/master (default dilewati, sama dengan pipeline)
+    rebuild: bool = False
+    mode: str = "cloud"
+    platform: str = "linux/amd64"
+    build_args: list[str] = field(default_factory=list)
+    expect_sha: str = ""            # sha dari pemicu (webhook/CI); beda dengan hasil resolve → peringatan
+    source: str = "manual"          # manual | api | hook | retry
+    requested_by: str = ""
+    # diisi service di sisi server, bukan oleh klien
+    gitops_write: bool = False      # False → stage gitops hanya menyusun rencana (dry-run), tanpa menulis
+    scan_queue: str = ""
+    skip: list[str] = field(default_factory=list)   # stage yang dilewati (retry: scan yang sudah sukses)
+
+
+@dataclass
+class PipelineResult:
+    status: str                     # succeeded
+    repo: str
+    ref: str
+    sha: str
+    image: str
+    stages: list[dict] = field(default_factory=list)
+    build_workflow_id: str = ""
+    scan_child_id: str = ""         # bukan *_workflow_id: `doa follow` tidak merangkai ulang child yang sudah selesai
+    gitops_child_id: str = ""
+    deploy_mode: str = ""           # write | plan | off
+    warnings: list[str] = field(default_factory=list)

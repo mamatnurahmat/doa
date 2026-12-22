@@ -40,6 +40,8 @@ SECTIONS = {
     "runtime": "Runtime",
     "api": "API HTTP (mode klien & server `doa api`)",
     "devsecops": "DevSecOps scan (Trivy + Semgrep)",
+    "gitops": "GitOps (mapping manifest & update tag image)",
+    "pipeline": "Pipeline end-to-end (webhook GitHub, opsional)",
 }
 
 KEYS: list[Key] = [
@@ -102,6 +104,12 @@ KEYS: list[Key] = [
         secret=True),
     Key("GITOPS_GIT_NAME", "doa-gitops", "gitops", "nama committer commit GitOps"),
     Key("GITOPS_GIT_EMAIL", "doa-gitops@users.noreply.github.com", "gitops", "email committer commit GitOps"),
+    Key("PIPELINE_HOOK_SECRET", "", "pipeline", "server: secret webhook GitHub untuk POST /v1/hooks/github "
+        "(kosong = webhook pipeline nonaktif)", secret=True),
+    Key("PIPELINE_HOOK_REPOS", "", "pipeline", "server: repo yang boleh dipicu webhook, pola glob dipisah koma "
+        "(kosong = tidak ada)"),
+    Key("PIPELINE_HOOK_REFS", "develop,staging,sandbox,v*", "pipeline", "server: ref yang memicu pipeline dari "
+        "webhook, pola glob dipisah koma"),
 ]
 CLIENT_REQUIRED = ("DOA_API_URL", "DOA_API_TOKEN")
 KEY_NAMES = [k.name for k in KEYS]
@@ -226,6 +234,9 @@ class Settings:
     gitops_write: bool = False
     gitops_git_name: str = "doa-gitops"
     gitops_git_email: str = "doa-gitops@users.noreply.github.com"
+    hook_secret: str = ""
+    hook_repos: tuple[str, ...] = ()
+    hook_refs: tuple[str, ...] = ("develop", "staging", "sandbox", "v*")
 
 
 # Lokasi plugin buildx bawaan Docker Desktop / Docker Engine per OS (dicari setelah PATH).
@@ -302,7 +313,14 @@ def settings() -> Settings:
         gitops_write=v["GITOPS_WRITE"].strip().lower() in ("1", "true", "yes", "on"),
         gitops_git_name=v["GITOPS_GIT_NAME"].strip() or "doa-gitops",
         gitops_git_email=v["GITOPS_GIT_EMAIL"].strip() or "doa-gitops@users.noreply.github.com",
+        hook_secret="" if "dummy" in v["PIPELINE_HOOK_SECRET"] else v["PIPELINE_HOOK_SECRET"].strip(),
+        hook_repos=_csv(v["PIPELINE_HOOK_REPOS"]),
+        hook_refs=_csv(v["PIPELINE_HOOK_REFS"]) or ("develop", "staging", "sandbox", "v*"),
     )
+
+
+def _csv(v: str) -> tuple[str, ...]:
+    return tuple(x.strip() for x in v.split(",") if x.strip())
 
 
 def _truthy(v: str) -> bool:

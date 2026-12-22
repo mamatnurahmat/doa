@@ -294,6 +294,9 @@ POC: rebuild service API gateway branch develop, build 25 detik, total 28 detik,
 | v0.2 | ReleaseWorkflow + gerbang persetujuan, context build ber-sha, PR GitOps (tanpa merge) |
 | v0.2 (sebagian) | Dockerfile, `doa api` + CLI mode klien, worker graceful shutdown, panduan [DEPLOY.md](DEPLOY.md) |
 | v0.2.1 | Mode aman build: tanpa build-arg kredensial, pre-flight Dockerfile, pemeriksaan image ([SECURITY.md](SECURITY.md)) |
+| v0.6.2 | Gerbang scan gagal-tertutup: scanner trivy yang diminta tetapi gagal menggagalkan `fail_on` (sebelumnya dihitung 0 temuan); stage scan pipeline menandai scanner gagal |
+| v0.6.1 | Cancel build menghentikan buildx sebelum push (heartbeat throttle 5 dtk + `WAIT_CANCELLATION_COMPLETED`), child build berakhir CANCELED |
+| v0.6.0 | `PipelineWorkflow`: pipeline end-to-end native Temporal (checkout → build → push → scan → gitops) dengan child yang sudah ada; `doa pipeline run/list/status/retry/cancel`, `doa follow pipe-…`; API `/v1/pipelines*` + webhook GitHub opsional `/v1/hooks/github` (HMAC, nonaktif default); stage gitops rencana saja selama `GITOPS_WRITE` mati: [PRD-pipeline.md](PRD-pipeline.md) |
 | v0.5.0 | `GitopsWorkflow`: `doa gitops deploy` (push/PR, tidak pernah merge), `doa build --deploy` (child async), `/v1/gitops` 202 + `/v1/gitops/<id>`; terkunci `GITOPS_WRITE` (default mati), token tulis `GITOPS_TOKEN`: [PRD-gitops.md](PRD-gitops.md) |
 | v0.4.1 | `deploy --dry-run` lewat API tetap jalan tanpa kredensial registry di pod API (`image_ready` = tidak dicek + peringatan); route gateway POST doa diberi `capacity` = `max_rate` |
 | v0.4.0 | `doa gitops resolve` + `deploy --dry-run` (F1 read-only, mapping PocketBase, pengaman downgrade, dedupe PR); API `/v1/gitops*`: [PRD-gitops.md](PRD-gitops.md) |
