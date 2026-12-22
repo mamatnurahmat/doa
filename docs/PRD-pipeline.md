@@ -1,0 +1,157 @@
+# PRD — doa pipeline (CI/CD end-to-end native Temporal)
+
+Status: **v0.6.0**, fase 1 (opt-in, manual/API). Dokumen ini menjelaskan `PipelineWorkflow`. Workflow ini menjalankan
+seluruh alur CI/CD sebagai satu workflow Temporal: checkout → build → push → scan → gitops.
+
+## 1. Latar belakang & tujuan
+
+Pipeline CI/CD yang umum dipakai (Tekton PipelineRun yang dipicu webhook, ditambah tracker status di database)
+tersebar di beberapa komponen. Ada webhook receiver, pembuat PipelineRun, watcher status, layanan GitOps, dan
+tabel status. Saat satu komponen lambat, status menjadi tidak konsisten. Retry juga harus disusun ulang manual
+dari step yang gagal.
+
+doa sudah memiliki tiap stage sebagai workflow Temporal yang teruji:
+
+- `BuildWorkflow`: build dan push image, dilewati bila image sudah ada.
+- `DevSecOpsWorkflow`: Trivy dan Semgrep, laporan, notifikasi.
+- `GitopsWorkflow`: update tag image, push atau PR, tidak pernah merge.
+
+`PipelineWorkflow` merangkai ketiganya menjadi satu pipeline. Tujuannya:
+
+1. **Native Temporal.** Status, riwayat, retry, dan pembatalan tersimpan di Temporal (history, memo, query
+   `progress`). Tidak ada tabel status atau watcher terpisah.
+2. **Berdiri sendiri.** Pipeline ini tidak membaca atau menulis pipeline lama (Tekton, receiver webhook lama,
+   tabel status lama), sehingga bisa berjalan berdampingan tanpa saling ganggu. Pipeline lama tidak diubah.
+3. **Alternatif ke depan.** Pemicu bisa dari CLI, API, atau webhook GitHub milik doa sendiri. Saat siap,
+   repo dapat dialihkan satu per satu.
+
+## 2. Alur
+
+```mermaid
+flowchart LR
+  T[CLI / API / webhook] --> P[PipelineWorkflow\npipe-repo-ref]
+  P --> C[checkout\nresolve_source]
+  C --> B[build + push\nchild BuildWorkflow\nbuild-repo-tag]
+  B --> S[scan\nchild DevSecOpsWorkflow\nscan-repo-tag]
+  B --> G[gitops\ngitops_plan → child GitopsWorkflow\ngitops-repo-tag]
+  S -. paralel .- G
+```
+
+| Stage | Isi | Hasil |
+|---|---|---|
+| checkout | `resolve_source`: sha commit, `cicd.json`, nama image (aturan tag sama dengan `doa build`) | `succeeded` |
+| build | child `BuildWorkflow` (cloud/lokal, mode aman) | `succeeded`; `skipped` bila image sudah ada |
+| push | hasil `verify_image` dari child build (digest, arsitektur) | `succeeded` / `skipped` (cache) |
+| scan | child `DevSecOpsWorkflow`, **paralel** dengan gitops; tanpa `fail_on` non-fatal | `succeeded` / `skipped` (mis. main/master) / `failed` (peringatan) |
+| gitops | `gitops_plan` (rencana). `no-route` → `skipped`; masalah → `failed`; `no-change`/`pr-exists` → `succeeded`; lainnya: tulis lewat child `GitopsWorkflow` **hanya bila `GITOPS_WRITE=true`**, selain itu rencana saja (`plan:would-pr`) | `succeeded` / `skipped` / `failed` |
+
+Aturan:
+
+- **Id workflow.** Tag memakai `pipe-<repo>-<tag>`. Branch memakai `pipe-<repo>-<branch>-<sha7>`. Satu run aktif
+  per commit, dan pemicu kedua mendapat run yang sama.
+- **Id child.** Child memakai id yang sama dengan perintah per stage (`build-…`, `scan-…`, `gitops-…`), sehingga
+  `doa build` atau `doa scan` manual tidak menghasilkan kerja ganda. Bila id itu sedang berjalan di luar
+  pipeline, stage gagal dengan pesan yang jelas.
+- **Gerbang scan.** Dengan `fail_on`, scan ditunggu sebelum gitops, dan temuan di atas ambang menggagalkan
+  pipeline sebelum deploy.
+- **Kegagalan.** Stage wajib yang gagal (build, gitops) membuat sisa stage `skipped` dan workflow gagal dengan
+  tipe `PipelineFailed`.
+- **Pembatalan.** `cancel` diteruskan ke child (`REQUEST_CANCEL`). Stage yang berjalan menjadi `cancelled`,
+  sisanya `skipped`.
+- **Retry.** Retry hanya untuk run yang gagal atau dibatalkan, pada commit yang sama. Bila branch sudah bergeser,
+  retry ditolak dan diminta run baru. Build, push, dan gitops idempoten (image ada → dilewati, PR ada →
+  `pr-exists`). Scan yang sudah sukses tidak diulang.
+
+## 3. Antarmuka
+
+CLI (mode klien lewat `DOA_API_URL`, atau langsung ke Temporal):
+
+```bash
+doa pipeline run REPO REF [--follow] [--no-scan] [--no-deploy] [--fail-on CRITICAL|HIGH]
+                          [--force-scan] [--rebuild] [--local|--cloud] [--build-arg K=V] [--sha SHA]
+doa pipeline status pipe-…  [--json]     # status per stage + tautan laporan/PR
+doa pipeline retry  pipe-…  [--follow]   # ulangi commit yang sama
+doa pipeline cancel pipe-…
+doa pipelines [--repo R] [--limit N]     # = doa pipeline list
+doa follow pipe-…                         # stage + langkah & tail log child yang sedang berjalan
+```
+
+API (`Authorization: Bearer`, kecuali webhook):
+
+| Method | Path | Keterangan |
+|---|---|---|
+| POST | `/v1/pipelines` | `{repo, ref, scan?, deploy?, fail_on?, force_scan?, rebuild?, mode?, platform?, build_args?, sha?, requested_by?}` → 202 |
+| GET | `/v1/pipelines?limit=&repo=` | daftar (maks 50) dari visibility Temporal |
+| GET | `/v1/pipelines/<id>` | status, `progress.stages[]`, `child` aktif (progres + tail log), hasil/error |
+| POST | `/v1/pipelines/<id>/retry` | 202; 409 bila masih berjalan, sudah sukses, atau ref bergeser |
+| POST | `/v1/pipelines/<id>/cancel` | 202; 409 bila tidak berjalan |
+| POST | `/v1/hooks/github` | webhook `push` GitHub, HMAC `X-Hub-Signature-256`; 404 selama `PIPELINE_HOOK_SECRET` kosong |
+
+Mode stage gitops (`write` / `plan` / `off`) ditentukan server dari `GITOPS_WRITE`, tidak bisa dinyalakan klien.
+
+Bentuk stage (`progress.stages[]`, juga `result.stages`):
+
+```json
+{"stage": "gitops", "phase": "cd", "seq": 5, "status": "succeeded", "started": "…", "ended": "…",
+ "note": "pr-exists: PR #12 sudah meng-update …", "workflow_id": "",
+ "meta": {"result": "pr-exists", "url": "https://github.com/…/pull/12", "repo": "…", "file": "…", "namespace": "…"}}
+```
+
+Memo workflow (untuk daftar & UI): `repo, ref, sha, image, kind=pipeline, source, requested_by, deploy_mode,
+outcome, stages` (ringkas: `checkout:ok build:skip …`), `gitops`, `pr`, `request` (untuk retry), `retry_of`.
+
+## 4. Webhook (opsional, fase berikutnya)
+
+`POST /v1/hooks/github` memverifikasi HMAC terlebih dahulu, baru membaca payload.
+
+- **Event yang dipicu.** Hanya event `push`. `ping`, event lain, ref yang dihapus, repo di luar
+  `PIPELINE_HOOK_REPOS` (glob; kosong = tidak ada), dan ref di luar `PIPELINE_HOOK_REFS` (default
+  `develop,staging,sandbox,v*`) dijawab 200 `{"ignored": …}`.
+- **Batas body.** 1 MiB khusus path ini; endpoint lain tetap 16 KiB.
+- **Pengaktifan.** Secret berisi kata `dummy` dianggap kosong, jadi `.env.example` tidak menyalakan webhook.
+- **Prasyarat.** Agar dipakai, repo GitHub perlu webhook baru yang menunjuk endpoint ini, dan path tersebut harus
+  bisa dijangkau GitHub (aturan WAF/gateway). Webhook lama tidak perlu diubah: pindahkan per repo, lalu matikan
+  pemicu lama untuk repo itu.
+
+## 5. Isolasi dari pipeline lama
+
+| Aspek | Pipeline lama | doa pipeline |
+|---|---|---|
+| Pemicu | webhook ke receiver lama | CLI/API doa; webhook doa sendiri (nonaktif default) |
+| Status | tabel status + watcher | Temporal (history, memo, query) |
+| Build | PipelineRun | `BuildWorkflow` (melewati image yang sudah ada, tidak menimpa) |
+| GitOps | layanan GitOps lama | `gitops_plan`/`GitopsWorkflow` (rencana saja sampai `GITOPS_WRITE=true`) |
+
+- **Commit yang sama.** Bila kedua pipeline berjalan pada commit yang sama, image yang sudah ada tidak dibangun
+  ulang. PR GitOps yang sama terdeteksi sebagai `pr-exists` (pola nama branch PR kedua sistem dikenali).
+- **Pengaman uji.** E2E memakai worker uji di task queue terpisah dengan pengaman yang memblokir semua
+  panggilan GitHub selain GET.
+
+## 6. Hasil uji (v0.6.0)
+
+- **Unit + server uji Temporal.** 26 test pipeline (114 total) memakai child dan activity palsu:
+  - jalur cache image + scan + rencana gitops
+  - build gagal → sisa stage dilewati
+  - branch tanpa route → gitops dilewati
+  - gerbang scan menahan gitops
+  - scan gagal tanpa gerbang → non-fatal
+  - mode tulis → child GitopsWorkflow; `pr-exists` tanpa child
+  - masalah gitops (downgrade) → gagal
+  - pembatalan → `cancelled` dan child scan ikut dibatalkan
+- **E2E di Temporal nyata** (worker uji ber-pengaman, `GITOPS_WRITE=false`):
+  - tag `v1.0.8` (image sudah ada, PR terbuka): build/push `skipped`, gitops `pr-exists` → COMPLETED.
+  - Run pertama gagal karena worker uji tanpa `GITOPS_MAP_URL`; `doa pipeline retry` pada commit yang sama →
+    COMPLETED.
+  - branch `develop`: gitops `no-change` → COMPLETED.
+  - retry run yang sudah sukses → ditolak dengan pesan jelas.
+  - pengaman mencatat 0 panggilan tulis ke GitHub.
+
+## 7. Fase berikutnya
+
+1. **UI.** Tampilkan daftar `/v1/pipelines` dan status per stage di dashboard (perlu token baca/akses gateway
+   untuk UI).
+2. **Pilot.** Aktifkan `GITOPS_WRITE` di worker dan API dengan token bot, lalu pilot 2–3 repo lewat CLI/API.
+3. **Webhook doa.** Aktifkan webhook doa per repo, matikan pemicu lama untuk repo tersebut, dan pantau satu
+   minggu.
+4. **Stage CD read-only** (`sync`/`rollout`): amati health dan sinkronisasi ArgoCD serta image live setelah PR
+   di-merge, tanpa sync otomatis ke production.

@@ -130,6 +130,20 @@ main/master), dengan blob sha agar tidak menimpa perubahan orang lain. Penulisan
 `GITOPS_WRITE=true` di worker dan API; token tulis `GITOPS_TOKEN` (akun bot, kosong = `GITHUB_TOKEN`).
 doa tidak pernah me-merge PR. Rincian dan hasil uji: [docs/PRD-gitops.md](docs/PRD-gitops.md).
 
+## Pipeline end-to-end
+
+`doa pipeline run REPO REF --follow` menjalankan seluruh alur CI/CD sebagai satu workflow Temporal
+(`PipelineWorkflow`): checkout → build → push → scan → gitops. Child-nya adalah `BuildWorkflow`,
+`DevSecOpsWorkflow`, dan `GitopsWorkflow`.
+
+- **Status:** status per stage, retry (`doa pipeline retry pipe-…`), pembatalan, dan riwayat tersimpan di Temporal.
+  Tidak ada tabel status atau watcher terpisah, dan pipeline lain tidak tersentuh.
+- **Stage gitops:** hanya menulis bila `GITOPS_WRITE=true`. Selain itu stage gitops berhenti di rencana
+  (`plan:would-pr`).
+- **Webhook GitHub (`POST /v1/hooks/github`):** tersedia tetapi nonaktif selama `PIPELINE_HOOK_SECRET` kosong.
+
+Rincian: [docs/PRD-pipeline.md](docs/PRD-pipeline.md).
+
 ## Pengembangan
 
 ```bash

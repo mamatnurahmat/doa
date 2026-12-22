@@ -4,6 +4,10 @@ BuildWorkflow — pengganti `bq <repo> <ref> --remote --cloud [--rebuild]`.
 Langkah: resolve_source → check_image → cloud_build (default) atau local_build → verify_image
 → cek ref bergeser → (opsional, --scan) picu DevSecOpsWorkflow sebagai child async.
 
+PipelineWorkflow — pipeline end-to-end native Temporal: checkout → build → push → scan → gitops, memakai
+BuildWorkflow, DevSecOpsWorkflow, dan GitopsWorkflow sebagai child. Status per stage lewat query `progress`.
+Tidak bergantung pada pipeline lama (Tekton/webhook-trigger/PocketBase pipeline_*).
+
 GitopsWorkflow — update tag image di repo GitOps (mapping PocketBase): push langsung atau branch + PR, tidak
 pernah merge. Dipicu `doa gitops deploy` atau `doa build --deploy` (child async setelah image tersedia).
 
@@ -13,20 +17,55 @@ Progres kedua workflow bisa diikuti lewat query `progress` dengan workflow id.
 """
 from __future__ import annotations
 
+import asyncio
 from datetime import timedelta
 
 from temporalio import workflow
 from temporalio.common import RetryPolicy
-from temporalio.exceptions import ActivityError, ApplicationError
+from temporalio.exceptions import (
+    ActivityError,
+    ApplicationError,
+    CancelledError,
+    ChildWorkflowError,
+    WorkflowAlreadyStartedError,
+)
 
 with workflow.unsafe.imports_passed_through():
-    from .activities import check_image, cloud_build, current_sha, local_build, resolve_source, verify_image
+    from .activities import (
+        check_image,
+        cloud_build,
+        current_sha,
+        local_build,
+        resolve_source,
+        verify_image,
+    )
     from .gitops import PROBLEM as GITOPS_PROBLEM
-    from .gitops import gitops_update
-    from .models import (BuildRequest, BuildResult, BuildSpec, GitopsRequest, GitopsResult, PublishRequest, RefCheck,
-                         ScanPart, ScanRequest, ScanResult, VerifyRequest)
-    from .scan import (cleanup_scan, evaluate_gate, publish_report, resolve_scan, scan_image, scan_source,
-                       summarize)
+    from .gitops import gitops_plan, gitops_update
+    from .models import (
+        BuildRequest,
+        BuildResult,
+        BuildSpec,
+        GitopsRequest,
+        GitopsResult,
+        PipelineRequest,
+        PipelineResult,
+        PublishRequest,
+        RefCheck,
+        ScanPart,
+        ScanRequest,
+        ScanResult,
+        VerifyRequest,
+    )
+    from .pipeline import initial_stages, summary
+    from .scan import (
+        cleanup_scan,
+        evaluate_gate,
+        publish_report,
+        resolve_scan,
+        scan_image,
+        scan_source,
+        summarize,
+    )
 
 FAST = RetryPolicy(maximum_attempts=3, initial_interval=timedelta(seconds=5))
 BUILD_RETRY = RetryPolicy(maximum_attempts=2, initial_interval=timedelta(seconds=30),
@@ -323,3 +362,276 @@ class GitopsWorkflow(_Progress):
         self._status = res.status
         _memo(outcome=res.status, pr=(res.pr or {}).get("url", ""), commit=res.commit)
         return res
+
+
+# ───────────────────────── Pipeline end-to-end ─────────────────────────
+def _cause(e: BaseException) -> str:
+    """Pesan inti dari ActivityError / ChildWorkflowError (ApplicationError di dalamnya)."""
+    c = getattr(e, "cause", None)
+    while isinstance(c, (ActivityError, ChildWorkflowError)) and getattr(c, "cause", None) is not None:
+        c = c.cause
+    return ((c.message if isinstance(c, ApplicationError) else str(c or e)) or type(e).__name__)[:400]
+
+
+def _is_cancel(e: BaseException) -> bool:
+    """Child/activity berakhir karena pembatalan (pipeline dibatalkan → child ikut dibatalkan)."""
+    c = getattr(e, "cause", None)
+    while c is not None and not isinstance(c, CancelledError):
+        c = getattr(c, "cause", None)
+    return isinstance(c, CancelledError)
+
+
+class PipelineFailed(Exception):
+    """Stage wajib gagal: sisa stage dilewati, workflow gagal dengan pesan stage tersebut."""
+
+
+@workflow.defn
+class PipelineWorkflow:
+    """checkout → build → push → scan → gitops. Child memakai id yang sama dengan perintah per stage
+    (build-…, scan-…, gitops-…), jadi pipeline dan `doa build/scan/gitops` tidak membuat kerja ganda."""
+
+    def __init__(self) -> None:
+        self._status = "starting"
+        self._image = ""
+        self._sha = ""
+        self._error = ""
+        self._steps: list[dict] = []
+        self._stages = initial_stages()
+        self._active = ""                   # child yang sedang ditunggu (untuk tail log di `doa follow`)
+        self._warnings: list[str] = []
+
+    @workflow.query
+    def progress(self) -> dict:
+        return {"status": self._status, "image": self._image, "sha": self._sha, "error": self._error,
+                "steps": self._steps, "stages": self._stages, "active_child": self._active,
+                "warnings": self._warnings}
+
+    # ── catatan stage ──
+    def _st(self, name: str) -> dict:
+        return next(s for s in self._stages if s["stage"] == name)
+
+    def _start(self, name: str, workflow_id: str = "") -> None:
+        st = self._st(name)
+        st.update(status="running", started=workflow.now().isoformat(), workflow_id=workflow_id)
+        self._status = name
+        self._steps.append({"step": name, "state": "running", "started": st["started"]})
+
+    def _finish(self, name: str, status: str, note: str = "", **meta) -> None:
+        st = self._st(name)
+        now = workflow.now().isoformat()
+        st.update(status=status, ended=now, note=note[:400])
+        st["started"] = st["started"] or now
+        st["meta"].update({k: v for k, v in meta.items() if v not in (None, "")})
+        if self._steps and self._steps[-1]["step"] == name and self._steps[-1]["state"] == "running":
+            step = self._steps[-1]
+        else:
+            step = {"step": name, "started": now}
+            self._steps.append(step)
+        step.update(state={"succeeded": "done", "failed": "failed"}.get(status, status), ended=now)
+        if note:
+            step["note"] = note[:400]
+
+    def _skip_rest(self, note: str) -> None:
+        for st in self._stages:
+            if st["status"] in ("pending", "running"):
+                st.update(status="skipped" if st["status"] == "pending" else "cancelled",
+                          ended=workflow.now().isoformat(), note=st["note"] or note)
+
+    def _memo(self, outcome: str, **extra) -> None:
+        workflow.upsert_memo({"outcome": outcome, "stages": summary(self._stages), **extra})
+
+    @workflow.run
+    async def run(self, req: PipelineRequest) -> PipelineResult:
+        info = workflow.info()
+        wf_id, queue = info.workflow_id, info.task_queue
+        by = req.requested_by
+        deploy_mode = "off" if not req.deploy else ("write" if req.gitops_write else "plan")
+        res = PipelineResult(status="running", repo=req.repo, ref=req.ref, sha="", image="", deploy_mode=deploy_mode)
+        scan_handle = None
+        try:
+            # ── checkout: resolve commit, cicd.json, dan nama image ──
+            self._start("checkout")
+            src = await workflow.execute_activity(resolve_source, BuildRequest(repo=req.repo, ref=req.ref),
+                                                  start_to_close_timeout=timedelta(minutes=2), retry_policy=FAST)
+            self._image, self._sha = src.image, src.sha
+            res.repo, res.sha, res.image = src.full_repo, src.sha, src.image
+            if req.expect_sha and not src.sha.startswith(req.expect_sha[:40]):
+                self._warnings.append(f"{src.ref} sekarang di {src.sha[:7]}, pemicu menyebut {req.expect_sha[:7]}")
+            self._finish("checkout", "succeeded", f"{src.full_repo}@{src.ref} = {src.sha[:7]} → {src.image} "
+                         f"(BRANCH={src.branch_env})", sha=src.sha[:7], image_tag=src.ref_id)
+
+            # ── build + push: child BuildWorkflow (image sudah ada → dilewati) ──
+            build_id = f"build-{src.repo}-{src.ref_id}"
+            self._start("build", build_id)
+            self._active = build_id
+            try:
+                b: BuildResult = await workflow.execute_child_workflow(
+                    BuildWorkflow.run,
+                    BuildRequest(repo=req.repo, ref=req.ref, rebuild=req.rebuild, platform=req.platform,
+                                 build_args=req.build_args, requested_by=by, mode=req.mode),
+                    id=build_id, task_queue=queue, parent_close_policy=workflow.ParentClosePolicy.REQUEST_CANCEL,
+                    memo={"repo": src.full_repo, "ref": src.ref, "sha": src.sha, "image": src.image,
+                          "mode": req.mode, "requested_by": by, "trigger": wf_id})
+            except WorkflowAlreadyStartedError:
+                self._finish("build", "failed", f"build {build_id} sedang berjalan di luar pipeline ini; "
+                             f"ulangi setelah selesai (doa follow {build_id})")
+                raise PipelineFailed(f"build {build_id} sedang berjalan") from None
+            except ChildWorkflowError as e:
+                if _is_cancel(e):
+                    raise asyncio.CancelledError from None
+                self._finish("build", "failed", _cause(e))
+                raise PipelineFailed(f"build gagal: {_cause(e)}") from None
+            finally:
+                self._active = ""
+            res.build_workflow_id = build_id
+            if b.status == "skipped-exists":
+                note = f"image sudah ada ({(b.before.digest if b.before else '')[:19]}…), build dilewati"
+                self._finish("build", "skipped", note, result="cache")
+                self._finish("push", "skipped", "tidak ada push (image sudah ada)", result="cache")
+            else:
+                self._finish("build", "succeeded", f"{b.build.duration_s:.0f}s" if b.build else "",
+                             mode=req.mode, result="built")
+                self._finish("push", "succeeded", f"{b.after.digest[:19]}… {','.join(b.after.archs)}"
+                             if b.after else "", digest=b.after.digest if b.after else "")
+            if b.ref_moved:
+                self._warnings.append("ref bergeser selama build (konteks build memakai nama ref)")
+
+            # ── scan: child DevSecOpsWorkflow, paralel dengan gitops (gerbang fail_on → ditunggu dulu) ──
+            scan_id = f"scan-{src.repo}-{src.ref_id}"
+            if not req.scan or "scan" in req.skip:
+                self._finish("scan", "skipped", "scan sudah sukses di run sebelumnya" if "scan" in req.skip
+                             else "tidak diminta (--no-scan)")
+            else:
+                self._start("scan", scan_id)
+                try:
+                    scan_handle = await workflow.start_child_workflow(
+                        DevSecOpsWorkflow.run,
+                        ScanRequest(repo=req.repo, ref=req.ref, fail_on=req.fail_on, force=req.force_scan,
+                                    requested_by=by),
+                        id=scan_id, task_queue=req.scan_queue or "devsecops",
+                        parent_close_policy=workflow.ParentClosePolicy.REQUEST_CANCEL,
+                        memo={"repo": src.full_repo, "ref": src.ref, "sha": src.sha, "image": src.image,
+                              "kind": "scan", "requested_by": by, "trigger": wf_id})
+                    res.scan_child_id = scan_id
+                except WorkflowAlreadyStartedError:
+                    self._finish("scan", "failed", f"scan {scan_id} sedang berjalan di luar pipeline ini")
+                    self._warnings.append(f"scan tidak dijalankan: {scan_id} sedang berjalan")
+                if scan_handle is not None and req.fail_on:
+                    await self._await_scan(scan_handle, gate=True)
+                    scan_handle = None
+
+            # ── gitops: rencana dulu (no-route → dilewati), tulis hanya bila GITOPS_WRITE=true ──
+            if deploy_mode == "off":
+                self._finish("gitops", "skipped", "tidak diminta (--no-deploy)")
+            else:
+                await self._gitops(req, src, wf_id, res)
+
+            if scan_handle is not None:
+                await self._await_scan(scan_handle, gate=False)
+                scan_handle = None
+        except PipelineFailed as e:
+            self._error = str(e)
+            self._skip_rest(f"dilewati: {e}"[:200])
+            self._status = "failed"
+            self._memo("failed", detail=self._error[:200])
+            raise ApplicationError(self._error, {"stages": self._stages}, type="PipelineFailed",
+                                   non_retryable=True) from None
+        except asyncio.CancelledError:
+            self._cancelled()
+            raise
+        except ActivityError as e:
+            if _is_cancel(e):
+                self._cancelled()
+                raise asyncio.CancelledError from None
+            self._error = _cause(e)
+            failed = next((s["stage"] for s in self._stages if s["status"] == "running"), "")
+            if failed:
+                self._finish(failed, "failed", self._error)
+            self._skip_rest(f"dilewati: {failed} gagal")
+            self._status = "failed"
+            self._memo("failed", detail=self._error[:200])
+            raise ApplicationError(f"{failed or 'pipeline'} gagal: {self._error}", type="PipelineFailed",
+                                   non_retryable=True) from None
+
+        self._status = "succeeded"
+        res.status, res.stages, res.warnings = "succeeded", self._stages, self._warnings
+        self._memo("succeeded", gitops=self._st("gitops")["meta"].get("result", ""),
+                   pr=self._st("gitops")["meta"].get("url", ""))
+        return res
+
+    def _cancelled(self) -> None:
+        self._error = "dibatalkan"
+        self._skip_rest("pipeline dibatalkan")
+        self._status = "cancelled"
+        self._memo("cancelled")
+
+    async def _await_scan(self, handle, *, gate: bool) -> None:
+        self._active = handle.id
+        try:
+            r: ScanResult = await handle
+        except ChildWorkflowError as e:
+            if _is_cancel(e):
+                raise asyncio.CancelledError from None
+            msg = _cause(e)
+            self._finish("scan", "failed", msg)
+            if gate:
+                raise PipelineFailed(f"scan gagal (gerbang): {msg}") from None
+            self._warnings.append(f"scan gagal (non-fatal): {msg[:200]}")
+            return
+        finally:
+            self._active = ""
+        if r.status == "skipped":
+            self._finish("scan", "skipped", str((r.gate or {}).get("skip") or "dilewati"))
+            return
+        img, fs = r.summary.get("image") or {}, r.summary.get("source") or {}
+        crit, high = img.get("CRITICAL", 0) + fs.get("CRITICAL", 0), img.get("HIGH", 0) + fs.get("HIGH", 0)
+        url = r.report.report_url if r.report else ""
+        self._finish("scan", "succeeded", f"CRITICAL {crit} · HIGH {high}" + (f" · {url}" if url else ""),
+                     critical=crit, high=high, url=url, env=r.env)
+
+    async def _gitops(self, req: PipelineRequest, src, wf_id: str, res: PipelineResult) -> None:
+        gid = f"gitops-{src.repo}-{src.ref_id}"
+        self._start("gitops")
+        greq = GitopsRequest(repo=req.repo, ref=req.ref, requested_by=req.requested_by, trigger=wf_id)
+        p: GitopsResult = await workflow.execute_activity(gitops_plan, greq, start_to_close_timeout=timedelta(minutes=2),
+                                                          retry_policy=FAST)
+        t = p.target or {}
+        where = {"repo": t.get("gitops_repo", ""), "file": t.get("path", ""), "namespace": t.get("namespace", "")}
+        if p.status == "no-route":
+            self._finish("gitops", "skipped", f"ref tidak di-deploy: {p.message}", result="no-route")
+            return
+        if p.status in GITOPS_PROBLEM:
+            self._finish("gitops", "failed", f"{p.status}: {p.message}", result=p.status, **where)
+            raise PipelineFailed(f"gitops {p.status}: {p.message}")
+        if not req.gitops_write or p.status in ("no-change", "pr-exists"):
+            pr = p.pr or {}
+            state = "succeeded"
+            prefix = "" if p.status in ("no-change", "pr-exists") else "rencana (GITOPS_WRITE mati, tidak menulis): "
+            self._finish("gitops", state, prefix + f"{p.status}: {p.message}",
+                         result=p.status if req.gitops_write or p.status in ("no-change", "pr-exists")
+                         else f"plan:{p.status}", url=pr.get("url") or p.file_url, pr_number=pr.get("number"),
+                         **where)
+            return
+        self._st("gitops")["workflow_id"] = gid
+        self._active = gid
+        try:
+            g: GitopsResult = await workflow.execute_child_workflow(
+                GitopsWorkflow.run, greq, id=gid, task_queue=workflow.info().task_queue,
+                parent_close_policy=workflow.ParentClosePolicy.REQUEST_CANCEL,
+                memo={"repo": src.full_repo, "ref": src.ref, "sha": src.sha, "image": src.image, "kind": "gitops",
+                      "requested_by": req.requested_by, "trigger": wf_id})
+        except WorkflowAlreadyStartedError:
+            self._finish("gitops", "failed", f"update {gid} sedang berjalan di luar pipeline ini", **where)
+            raise PipelineFailed(f"gitops {gid} sedang berjalan") from None
+        except ChildWorkflowError as e:
+            if _is_cancel(e):
+                raise asyncio.CancelledError from None
+            self._finish("gitops", "failed", _cause(e), **where)
+            raise PipelineFailed(f"gitops gagal: {_cause(e)}") from None
+        finally:
+            self._active = ""
+        res.gitops_child_id = gid
+        pr = g.pr or {}
+        self._finish("gitops", "succeeded", f"{g.status}: {g.message}", result=g.status,
+                     url=pr.get("url") or g.commit_url or g.file_url, pr_number=pr.get("number"),
+                     commit=g.commit[:7] if g.commit else "", **where)

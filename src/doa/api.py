@@ -13,6 +13,15 @@ Endpoint (JSON):
   POST /v1/gitops               {repo, ref, tag?, allow_downgrade?, dry_run?} → 200 rencana (dry_run: true) atau
                                 202 GitopsWorkflow (push/PR; hanya bila GITOPS_WRITE=true, selain itu 403)
   GET  /v1/gitops/<workflow_id> status update GitOps
+  POST /v1/pipelines            {repo, ref, scan?, deploy?, fail_on?, force_scan?, rebuild?, mode?, sha?} → 202
+                                pipeline end-to-end (checkout → build → push → scan → gitops); stage gitops menulis
+                                hanya bila GITOPS_WRITE=true, selain itu rencana (dry-run)
+  GET  /v1/pipelines?limit=N&repo=R   pipeline terakhir (maks 50)
+  GET  /v1/pipelines/<workflow_id>    status per stage, child aktif + tail log, hasil/error
+  POST /v1/pipelines/<workflow_id>/retry   ulangi commit yang sama (409 bila masih berjalan / ref bergeser)
+  POST /v1/pipelines/<workflow_id>/cancel  batalkan pipeline yang berjalan
+  POST /v1/hooks/github         webhook push GitHub (HMAC X-Hub-Signature-256, tanpa Bearer); nonaktif (404)
+                                selama PIPELINE_HOOK_SECRET kosong; hanya repo PIPELINE_HOOK_REPOS & ref PIPELINE_HOOK_REFS
 
 Auth: header `Authorization: Bearer <token>`; token diterima dari API_TOKENS (`nama:token,…`),
 nama dicatat sebagai `requested_by`. Hanya stdlib: ThreadingHTTPServer + satu event loop
@@ -35,12 +44,16 @@ from urllib.parse import parse_qs, urlsplit
 from . import __version__
 from .config import ConfigError
 from .gitops import GitopsRequestError
-from .models import SCANNERS, BuildRequest, GitopsRequest, ScanRequest
-from .service import GITOPS_ID_RE, SCAN_ID_RE, WORKFLOW_ID_RE, RequestError, validate, validate_scan
+from .models import SCANNERS, BuildRequest, GitopsRequest, PipelineRequest, ScanRequest
+from .pipeline import HookIgnored, parse_push, verify_signature
+from .service import (GITOPS_ID_RE, PIPE_ID_RE, SCAN_ID_RE, WORKFLOW_ID_RE, ConflictError, RequestError, validate,
+                      validate_pipeline, validate_scan)
 
 WRITE_OFF = "penulisan GitOps dinonaktifkan di server ini (GITOPS_WRITE bukan true); pakai \"dry_run\": true"
 
 MAX_BODY = 16 * 1024
+HOOK_PATH = "/v1/hooks/github"
+HOOK_MAX_BODY = 1024 * 1024          # payload push GitHub bisa besar (daftar commit)
 MIN_TOKEN_LEN = 16
 NAME_RE = re.compile(r"^[A-Za-z0-9._@-]{1,64}$")
 
@@ -88,6 +101,18 @@ class Ops:
     gitops_route: Callable[[str, str], Any] | None = None        # (repo, ref) → coroutine
     gitops_plan: Callable[[str, str, str, bool], Any] | None = None  # (repo, ref, tag, allow_downgrade) → coroutine
     start_gitops: Callable[[GitopsRequest], Any] | None = None
+    start_pipeline: Callable[[PipelineRequest], Any] | None = None
+    list_pipelines: Callable[[int, str], Any] | None = None
+    retry_pipeline: Callable[[str, str], Any] | None = None         # (workflow_id, requested_by)
+    cancel_pipeline: Callable[[str], Any] | None = None
+
+
+@dataclass
+class Hook:
+    """Webhook GitHub → pipeline. secret kosong = nonaktif."""
+    secret: str = ""
+    repos: tuple[str, ...] = ()
+    refs: tuple[str, ...] = ("develop", "staging", "sandbox", "v*")
 
 
 def _rpc_not_found(e: Exception) -> bool:
@@ -100,14 +125,19 @@ def _rpc_not_found(e: Exception) -> bool:
 
 class App:
     def __init__(self, ops: Ops, runner: Callable[[Any], Any], tokens: dict[str, str],
-                 allowed_modes: tuple[str, ...], org: str, default_platform: str, gitops_write: bool = False) -> None:
+                 allowed_modes: tuple[str, ...], org: str, default_platform: str, gitops_write: bool = False,
+                 hook: Hook | None = None) -> None:
         self.ops, self.run, self.tokens = ops, runner, tokens
         self.allowed_modes, self.org, self.default_platform = allowed_modes, org, default_platform
         self.gitops_write = gitops_write
+        self.hook = hook or Hook()
 
-    def handle(self, method: str, path: str, query: dict, body: bytes, auth: str) -> tuple[int, Any]:
+    def handle(self, method: str, path: str, query: dict, body: bytes, auth: str,
+               headers: dict[str, str] | None = None) -> tuple[int, Any]:
         if path == "/healthz" and method == "GET":
             return 200, {"ok": True, "version": __version__}
+        if path == HOOK_PATH and method == "POST":
+            return self._hook(body, headers or {})
         who = identify(auth, self.tokens)
         if not who:
             return 401, {"error": "token tidak valid atau tidak ada (Authorization: Bearer <token>)"}
@@ -152,7 +182,24 @@ class App:
                 if not GITOPS_ID_RE.match(m.group(1)):
                     return 400, {"error": "workflow id gitops tidak valid (gitops-…)"}
                 return 200, self.run(self.ops.status(m.group(1)))
+            if path == "/v1/pipelines" and method == "POST" and self.ops.start_pipeline:
+                return 202, self.run(self.ops.start_pipeline(self._pipeline_request(body, who)))
+            if path == "/v1/pipelines" and method == "GET" and self.ops.list_pipelines:
+                return 200, self.run(self.ops.list_pipelines(_int(query, "limit", 10, 1, 50), _str(query, "repo")))
+            m = re.fullmatch(r"/v1/pipelines/([^/]+)(?:/(retry|cancel))?", path)
+            if m and self.ops.start_pipeline:
+                wf_id, action = m.group(1), m.group(2)
+                if not PIPE_ID_RE.match(wf_id):
+                    return 400, {"error": "workflow id pipeline tidak valid (pipe-…)"}
+                if method == "GET" and not action:
+                    return 200, self.run(self.ops.status(wf_id))
+                if method == "POST" and action == "retry" and self.ops.retry_pipeline:
+                    return 202, self.run(self.ops.retry_pipeline(wf_id, self._who(self._body(body), who)))
+                if method == "POST" and action == "cancel" and self.ops.cancel_pipeline:
+                    return 202, self.run(self.ops.cancel_pipeline(wf_id))
             return 404, {"error": f"tidak ada endpoint {method} {path}"}
+        except ConflictError as e:
+            return 409, {"error": str(e)}
         except GitopsRequestError as e:
             return 400, {"error": str(e)}
         except RequestError as e:
@@ -193,6 +240,49 @@ class App:
         validate_scan(req, org=self.org)
         return req
 
+    def _pipeline_request(self, body: bytes, who: str, source: str = "api") -> PipelineRequest:
+        d = self._body(body)
+        args = d.get("build_args") or []
+        if not isinstance(args, list):
+            raise RequestError("build_args harus list KEY=VALUE")
+        req = PipelineRequest(
+            repo=str(d.get("repo") or ""), ref=str(d.get("ref") or ""),
+            scan=d.get("scan", True) is not False, deploy=d.get("deploy", True) is not False,
+            fail_on=str(d.get("fail_on") or "").upper(), force_scan=d.get("force_scan") is True,
+            rebuild=d.get("rebuild") is True, mode=str(d.get("mode") or self.allowed_modes[0]).lower(),
+            platform=str(d.get("platform") or self.default_platform), build_args=[str(a) for a in args],
+            expect_sha=str(d.get("sha") or "").lower(), source=source, requested_by=self._who(d, who))
+        validate_pipeline(req, allowed_modes=self.allowed_modes, org=self.org)
+        return req
+
+    def _hook(self, body: bytes, headers: dict[str, str]) -> tuple[int, Any]:
+        """Webhook GitHub: verifikasi HMAC dulu, baru parse. Event yang tidak memicu → 200 {ignored}."""
+        if not self.hook.secret or not self.ops.start_pipeline:
+            return 404, {"error": "webhook pipeline tidak aktif (PIPELINE_HOOK_SECRET kosong)"}
+        if not verify_signature(self.hook.secret, body, headers.get("X-Hub-Signature-256", "")):
+            return 401, {"error": "signature webhook tidak valid"}
+        try:
+            payload = json.loads(body or b"{}")
+            ev = parse_push(headers.get("X-GitHub-Event", ""), payload if isinstance(payload, dict) else {},
+                            org=self.org, repos=self.hook.repos, refs=self.hook.refs)
+        except HookIgnored as e:
+            return 200, {"ignored": str(e)}
+        except json.JSONDecodeError:
+            return 400, {"error": "body bukan JSON"}
+        req = PipelineRequest(repo=ev["repo"], ref=ev["ref"], expect_sha=ev["sha"], source="hook",
+                              mode=self.allowed_modes[0], platform=self.default_platform,
+                              requested_by=f"github/{ev['pusher']}" if ev["pusher"] else "github")
+        try:
+            validate_pipeline(req, allowed_modes=self.allowed_modes, org=self.org)
+            out = self.run(self.ops.start_pipeline(req))
+        except RequestError as e:
+            return 400, {"error": str(e)}
+        except Exception as e:  # noqa: BLE001
+            print(f"doa api: webhook {ev['repo']}@{ev['ref']} gagal: {type(e).__name__}: {e}", file=sys.stderr,
+                  flush=True)
+            return 500, {"error": f"{type(e).__name__}: {str(e)[:200]}"}
+        return 202, {**out, "delivery": headers.get("X-GitHub-Delivery", "")[:64]}
+
     def _request(self, body: bytes, who: str) -> BuildRequest:
         d = self._body(body)
         args = d.get("build_args") or []
@@ -230,11 +320,14 @@ def make_handler(app: App) -> type[BaseHTTPRequestHandler]:
                 length = int(self.headers.get("Content-Length") or 0)
             except ValueError:
                 length = -1
-            if length < 0 or length > MAX_BODY:
-                self._send(413, {"error": f"body maksimal {MAX_BODY} byte"})
+            limit = HOOK_MAX_BODY if u.path == HOOK_PATH else MAX_BODY
+            if length < 0 or length > limit:
+                self._send(413, {"error": f"body maksimal {limit} byte"})
                 return
             body = self.rfile.read(length) if length else b""
-            code, obj = app.handle(method, u.path, parse_qs(u.query), body, self.headers.get("Authorization", ""))
+            hdrs = {k: self.headers.get(k, "") for k in ("X-Hub-Signature-256", "X-GitHub-Event", "X-GitHub-Delivery")}
+            code, obj = app.handle(method, u.path, parse_qs(u.query), body, self.headers.get("Authorization", ""),
+                                   hdrs)
             self._send(code, obj)
 
         def _send(self, code: int, obj: Any) -> None:
@@ -278,13 +371,20 @@ def serve(listen: str) -> None:
               start_scan=lambda r: service.start_scan(client, r), list_scans=lambda n: service.list_scans(client, n),
               gitops_route=lambda r, f: asyncio.to_thread(gitops.route, s, r, f),
               gitops_plan=lambda r, f, t, dg: asyncio.to_thread(gitops.dry_run, s, r, f, t, dg),
-              start_gitops=lambda r: service.start_gitops(client, r))
-    app = App(ops, run, tokens, s.api_allowed_modes, s.github_org, s.platform, gitops_write=s.gitops_write)
+              start_gitops=lambda r: service.start_gitops(client, r),
+              start_pipeline=lambda r: service.start_pipeline(client, r),
+              list_pipelines=lambda n, repo: service.list_pipelines(client, n, repo),
+              retry_pipeline=lambda w, by: service.retry_pipeline(client, w, by),
+              cancel_pipeline=lambda w: service.cancel_pipeline(client, w))
+    hook = Hook(secret=s.hook_secret, repos=s.hook_repos, refs=s.hook_refs)
+    app = App(ops, run, tokens, s.api_allowed_modes, s.github_org, s.platform, gitops_write=s.gitops_write,
+              hook=hook)
     host, port = listen.rsplit(":", 1)
     httpd = ThreadingHTTPServer((host, int(port)), make_handler(app))
     httpd.daemon_threads = True
     print(f"🌐 doa api · listen {listen} · temporal {s.temporal_address} ns={s.temporal_namespace} "
           f"queue={s.task_queue} scan={s.scan_queue} · token {len(tokens)} · mode {','.join(s.api_allowed_modes)}"
-          f" · gitops write={'on' if s.gitops_write else 'off'}",
+          f" · gitops write={'on' if s.gitops_write else 'off'}"
+          f" · webhook pipeline={'on (' + str(len(s.hook_repos)) + ' pola repo)' if s.hook_secret else 'off'}",
           flush=True)
     httpd.serve_forever()
