@@ -1,6 +1,6 @@
 # PRD — doa pipeline (CI/CD end-to-end native Temporal)
 
-Status: **v0.6.0**, fase 1 (opt-in, manual/API). Dokumen ini menjelaskan `PipelineWorkflow`. Workflow ini menjalankan
+Status: **v0.6.2**, fase 1 (opt-in, manual/API). Dokumen ini menjelaskan `PipelineWorkflow`. Workflow ini menjalankan
 seluruh alur CI/CD sebagai satu workflow Temporal: checkout → build → push → scan → gitops.
 
 ## 1. Latar belakang & tujuan
@@ -145,6 +145,39 @@ outcome, stages` (ringkas: `checkout:ok build:skip …`), `gitops`, `pr`, `reque
   - branch `develop`: gitops `no-change` → COMPLETED.
   - retry run yang sudah sukses → ditolak dengan pesan jelas.
   - pengaman mencatat 0 panggilan tulis ke GitHub.
+
+### Uji di cluster (v0.6.1–v0.6.2)
+
+Worker, API, dan gateway yang sebenarnya dipakai. `GITOPS_WRITE` tetap mati. Stage scan memakai worker scan
+sementara pada task queue uji dengan `REPORT_REPO`, `NOTIF_URL`, dan `SCAN_HOOK` dikosongkan, sehingga tidak ada
+laporan yang di-commit dan tidak ada notifikasi.
+
+| Uji | Hasil |
+|---|---|
+| Start dua kali untuk commit yang sama | run kedua `started=false`, `run_id` sama (tanpa kerja ganda) |
+| Cancel saat `buildx build` sedang berjalan | pipeline CANCELED ±4 dtk, child build CANCELED, proses buildx dihentikan, image **tidak** ter-push |
+| Retry run yang dibatalkan | build penuh di Build Cloud ±26 dtk → push → COMPLETED |
+| Scan nyata, `--fail-on CRITICAL` | trivy fs + semgrep + trivy image selesai (CRITICAL 0 · HIGH 4) → gerbang lolos → gitops `no-change` |
+| Scan nyata, `--fail-on HIGH` | gerbang gagal `image.HIGH=4` → gitops dilewati, pipeline FAILED + saran retry |
+| Scanner gagal semua, `--fail-on CRITICAL` | gerbang gagal "trivy-image/trivy-fs gagal (tanpa hasil)" (gagal-tertutup) |
+| Dua pipeline paralel (tag + branch) | keduanya COMPLETED |
+| `sha` pemicu beda dengan ref | run tetap jalan dengan peringatan |
+| Klien mengirim `gitops_write: true` | diabaikan, `deploy_mode=plan` (hanya server yang menentukan) |
+| Validasi input | repo/ref tidak ada → 404; nama repo tidak valid, `fail_on`, mode, `limit` salah → 400; id bukan `pipe-…` → 400 |
+| Gateway | POST per token > 6/menit → 429 (rate limit) |
+
+Bug yang ditemukan dan diperbaiki dari uji ini:
+
+- **v0.6.1, pembatalan build.** Sebelumnya cancel hanya menghentikan workflow. Activity build baru menerima
+  pembatalan lewat heartbeat yang di-throttle SDK sampai ±60 dtk, sehingga buildx tetap jalan dan mem-push image.
+  Perbaikan:
+  - worker memakai `max_heartbeat_throttle_interval=5s`;
+  - `BuildWorkflow` menunggu activity benar-benar berhenti (`WAIT_CANCELLATION_COMPLETED`, di balik
+    `workflow.patched`), lalu berakhir CANCELED, bukan FAILED.
+- **v0.6.2, gerbang scan gagal-terbuka.** Bila scanner gagal, hasilnya dihitung sebagai 0 temuan: gerbang
+  `fail_on` lolos dan stage tampil "CRITICAL 0 · HIGH 0". Perbaikan:
+  - `evaluate_gate` kini gagal bila scanner trivy yang diminta tidak menghasilkan data;
+  - stage scan pipeline tampil `failed` ("semua scanner gagal") atau memberi tanda ⚠ untuk scanner yang gagal.
 
 ## 7. Fase berikutnya
 

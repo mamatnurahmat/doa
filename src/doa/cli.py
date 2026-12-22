@@ -602,6 +602,11 @@ async def cmd_quota(a: argparse.Namespace) -> None:
 
 
 # ───────────────────────── worker / tunnel ─────────────────────────
+# Pembatalan sampai ke activity lewat respons heartbeat. Default SDK men-throttle heartbeat sampai 60 dtk
+# (0,8 × heartbeat_timeout), sehingga build yang dibatalkan bisa terus berjalan dan mem-push image.
+HEARTBEAT_THROTTLE = timedelta(seconds=5)
+
+
 async def cmd_worker(a: argparse.Namespace) -> None:
     from temporalio.worker import Worker
 
@@ -621,7 +626,8 @@ async def cmd_worker(a: argparse.Namespace) -> None:
         queue, wfs, acts = (s.task_queue, [BuildWorkflow, GitopsWorkflow, PipelineWorkflow],
                             [*ALL, gitops_update, gitops_plan])
     w = Worker(client, task_queue=queue, workflows=wfs, activities=acts,
-               max_concurrent_activities=a.concurrency, graceful_shutdown_timeout=timedelta(seconds=a.grace))
+               max_concurrent_activities=a.concurrency, graceful_shutdown_timeout=timedelta(seconds=a.grace),
+               max_heartbeat_throttle_interval=HEARTBEAT_THROTTLE)
     # SIGTERM (rollout/restart pod): berhenti mengambil tugas baru, tunggu build berjalan maks --grace detik.
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGTERM, signal.SIGINT):

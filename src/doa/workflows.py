@@ -75,6 +75,9 @@ BUILD_RETRY = RetryPolicy(maximum_attempts=2, initial_interval=timedelta(seconds
 MEMO_PATCH = "doa-memo-v1"
 SCAN_CHILD_PATCH = "doa-scan-child-v1"
 GITOPS_CHILD_PATCH = "doa-gitops-child-v1"
+# Batal saat build: tunggu activity benar-benar berhenti (proses buildx di-kill) lalu workflow CANCELED.
+# Run lama (tanpa marker) tetap memakai perilaku lama saat replay.
+BUILD_CANCEL_PATCH = "doa-build-cancel-v1"
 # 409 (file berubah di antara baca & tulis) / 5xx GitHub → ulang dari baca; izin/konfigurasi → gagal permanen
 GITOPS_RETRY = RetryPolicy(maximum_attempts=4, initial_interval=timedelta(seconds=10),
                            non_retryable_error_types=["GitopsWriteDisabled", "GitopsRequestError", "ConfigError",
@@ -185,15 +188,24 @@ class BuildWorkflow(_Progress):
 
         local = req.mode == "local"
         step = "local_build" if local else "cloud_build"
+        wait_cancel = workflow.patched(BUILD_CANCEL_PATCH)
         self._begin(step)
         try:
             out = await workflow.execute_activity(
                 local_build if local else cloud_build,
                 BuildSpec(source=src, platform=req.platform, build_args=req.build_args, mode=req.mode),
                 start_to_close_timeout=timedelta(minutes=60), heartbeat_timeout=timedelta(minutes=2),
-                retry_policy=BUILD_RETRY)
+                retry_policy=BUILD_RETRY,
+                cancellation_type=(workflow.ActivityCancellationType.WAIT_CANCELLATION_COMPLETED if wait_cancel
+                                   else workflow.ActivityCancellationType.TRY_CANCEL))
         except ActivityError as e:
             cause = e.cause
+            if wait_cancel and isinstance(cause, CancelledError):
+                self._error = "dibatalkan"
+                _memo(outcome="cancelled")
+                self._end("cancelled", note="dibatalkan; proses build di worker sudah dihentikan")
+                self._status = "cancelled"
+                raise asyncio.CancelledError from None
             self._error = (cause.message if isinstance(cause, ApplicationError) else str(cause or e))[:400]
             quota = isinstance(e.cause, ApplicationError) and e.cause.type == "QuotaExceeded"
             _memo(outcome="quota" if quota else "failed", detail=self._error[:200])
@@ -313,7 +325,7 @@ class DevSecOpsWorkflow(_Progress):
             await workflow.execute_activity(cleanup_scan, t, start_to_close_timeout=timedelta(minutes=2),
                                             retry_policy=FAST)
 
-        gate = evaluate_gate(req.fail_on, summary)
+        gate = evaluate_gate(req.fail_on, summary, t.scanners)
         img, fs = summary.get("image") or {}, summary.get("source") or {}
         _memo(outcome="gate-failed" if gate and not gate["passed"] else "scanned",
               critical=img.get("CRITICAL", 0) + fs.get("CRITICAL", 0), high=img.get("HIGH", 0) + fs.get("HIGH", 0),
@@ -324,7 +336,8 @@ class DevSecOpsWorkflow(_Progress):
         if gate and not gate["passed"]:
             self._status = "gate-failed"
             raise ApplicationError(f"gerbang fail_on={req.fail_on} gagal: "
-                                   + ", ".join(f"{k}={v}" for k, v in gate["hits"].items())
+                                   + ", ".join([*(f"{k}={v}" for k, v in gate["hits"].items()),
+                                                *(f"{n} gagal (tanpa hasil)" for n in gate.get("missing", []))])
                                    + (f" · laporan {report.report_url}" if report and report.report_url else ""),
                                    type="ScanGateFailed", non_retryable=True)
         return result
@@ -586,8 +599,17 @@ class PipelineWorkflow:
         img, fs = r.summary.get("image") or {}, r.summary.get("source") or {}
         crit, high = img.get("CRITICAL", 0) + fs.get("CRITICAL", 0), img.get("HIGH", 0) + fs.get("HIGH", 0)
         url = r.report.report_url if r.report else ""
-        self._finish("scan", "succeeded", f"CRITICAL {crit} · HIGH {high}" + (f" · {url}" if url else ""),
-                     critical=crit, high=high, url=url, env=r.env)
+        bad = [p.name for p in r.parts if not p.ok]
+        if bad and len(bad) == len(r.parts):          # tidak ada hasil sama sekali: jangan tampil "CRITICAL 0"
+            msg = f"semua scanner gagal ({', '.join(bad)}); tidak ada hasil"
+            self._finish("scan", "failed", msg + (f" · {url}" if url else ""), url=url, env=r.env, failed_scanners=bad or None)
+            self._warnings.append(f"scan gagal (non-fatal): {msg}")
+            return
+        note = f"CRITICAL {crit} · HIGH {high}" + (f" · ⚠ gagal: {', '.join(bad)}" if bad else "")
+        if bad:
+            self._warnings.append(f"scanner gagal (non-fatal): {', '.join(bad)}")
+        self._finish("scan", "succeeded", note + (f" · {url}" if url else ""),
+                     critical=crit, high=high, url=url, env=r.env, failed_scanners=bad or None)
 
     async def _gitops(self, req: PipelineRequest, src, wf_id: str, res: PipelineResult) -> None:
         gid = f"gitops-{src.repo}-{src.ref_id}"

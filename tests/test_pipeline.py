@@ -21,6 +21,7 @@ from doa.models import (
     GitopsResult,
     ImageInfo,
     PipelineRequest,
+    ScanPart,
     ScanRequest,
     ScanResult,
     SourceInfo,
@@ -335,6 +336,16 @@ class FakeScan:
         if SCENARIO.get("scan") == "gate":
             raise ApplicationError("gerbang fail_on=CRITICAL gagal: CRITICAL=2", type="ScanGateFailed",
                                    non_retryable=True)
+        if SCENARIO.get("scan") == "allfail":          # kedua trivy + semgrep gagal → tidak ada hasil
+            return ScanResult(status="scanned", image="acme/svc:v1", sha="abc", env="develop",
+                              summary={"image": None, "source": None, "sast": None},
+                              parts=[ScanPart(n, False, note="Permission denied")
+                                     for n in ("trivy-fs", "semgrep", "trivy-image")])
+        if SCENARIO.get("scan") == "partfail":
+            return ScanResult(status="scanned", image="acme/svc:v1", sha="abc", env="develop",
+                              summary={"image": None, "source": {"CRITICAL": 0, "HIGH": 3}, "sast": {"ERROR": 0}},
+                              parts=[ScanPart("trivy-fs", True, {"HIGH": 3}), ScanPart("semgrep", True, {}),
+                                     ScanPart("trivy-image", False, note="timeout")])
         return ScanResult(status="scanned", image="acme/svc:v1", sha="abc", env="production",
                           summary={"image": {"CRITICAL": 1, "HIGH": 2}, "source": {"CRITICAL": 0, "HIGH": 1}})
 
@@ -481,3 +492,70 @@ def test_workflow_cancel_propagates_to_children(env):
             break
         env[0].run_until_complete(asyncio.sleep(0.05))
     assert "scan-cancelled" in CALLS
+
+
+# ── BuildWorkflow asli: pembatalan harus menghentikan proses build (bukan hanya workflow) ──
+@activity.defn(name="check_image")
+async def fake_check_image(image: str) -> ImageInfo:
+    return ImageInfo(image=image, exists=False)
+
+
+@activity.defn(name="cloud_build")
+async def fake_cloud_build(spec) -> None:
+    CALLS.append("build-activity-start")
+    try:
+        while True:                                   # seperti buildx: heartbeat tiap detik sampai dibatalkan
+            activity.heartbeat({"step": "buildx build"})
+            await asyncio.sleep(1)
+    except asyncio.CancelledError:
+        CALLS.append("build-activity-cancelled")      # di sini activity asli me-kill proses buildx
+        raise
+
+
+def test_cancel_during_real_build_stops_activity_first(env):
+    from datetime import timedelta
+
+    from doa.cli import HEARTBEAT_THROTTLE
+    from doa.workflows import BuildWorkflow
+
+    loop, e = env
+    CALLS.clear()
+    q = f"pipe-{uuid.uuid4().hex[:8]}"
+
+    async def go():
+        async with Worker(e.client, task_queue=q, workflows=[PipelineWorkflow, BuildWorkflow],
+                          activities=[fake_resolve, fake_plan, fake_check_image, fake_cloud_build],
+                          workflow_runner=UnsandboxedWorkflowRunner(), max_heartbeat_throttle_interval=HEARTBEAT_THROTTLE):
+            h = await e.client.start_workflow(PipelineWorkflow.run, PipelineRequest(repo="svc", ref="v5.0.0"),
+                                              id=f"pipe-test-{q}", task_queue=q)
+            for _ in range(400):
+                if "build-activity-start" in CALLS:
+                    break
+                await asyncio.sleep(0.05)
+            await h.cancel()
+            with pytest.raises(WorkflowFailureError):
+                await h.result()
+            child = e.client.get_workflow_handle("build-svc-v5.0.0")
+            cdesc = await child.describe()
+            return await h.query("progress"), cdesc.status.name, await child.query("progress"), await cdesc.memo()
+
+    prog, child_status, child_prog, memo = loop.run_until_complete(go())
+    assert HEARTBEAT_THROTTLE <= timedelta(seconds=5)
+    assert "build-activity-cancelled" in CALLS                    # proses build benar-benar dihentikan
+    assert child_status == "CANCELED" and child_prog["status"] == "cancelled" and memo["outcome"] == "cancelled"
+    st = _stages(prog)
+    assert prog["status"] == "cancelled" and st["build"]["status"] == "cancelled"
+    assert [st[k]["status"] for k in ("push", "scan", "gitops")] == ["skipped", "skipped", "skipped"]
+
+
+def test_workflow_scan_without_results_is_not_reported_as_zero(env):
+    res, err, prog = run_pipeline(env, PipelineRequest(repo="svc", ref="v1.0.8"), scan="allfail")
+    st = _stages(prog)
+    assert err is None and res.status == "succeeded"          # tanpa gerbang: non-fatal
+    assert st["scan"]["status"] == "failed" and "semua scanner gagal" in st["scan"]["note"]
+    assert "CRITICAL 0" not in st["scan"]["note"]
+    assert any("scan gagal" in w for w in res.warnings)
+    res, err, prog = run_pipeline(env, PipelineRequest(repo="svc", ref="v1.0.8"), scan="partfail")
+    st = _stages(prog)
+    assert st["scan"]["status"] == "succeeded" and "⚠ gagal: trivy-image" in st["scan"]["note"]
+    assert st["scan"]["meta"]["failed_scanners"] == ["trivy-image"]
