@@ -214,6 +214,17 @@ def test_api_relay_from_incoming_webhook():
     assert app.handle("POST", "/v1/pipelines/relay", {}, b'{"repo":"../x","ref":"develop"}', AUTH)[0] == 400
     code, body = app.handle("POST", "/v1/pipelines/relay", {}, b'{"repo":"svc","ref":"v1","author":"a b;"}', AUTH)
     assert code == 202 and ops.relayed[-1][0].requested_by == "alice"   # author tidak valid → diabaikan
+    assert ops.relayed[-1][0].origin == ""                             # tanpa origin = push GitHub (webhook)
+    # Pemicu manual devops-app lewat saklar webhook-trigger: origin + identitas user dicatat.
+    manual = {"repo": "svc", "ref": "develop", "sha": "abc1234", "author": "dev-1", "origin": "Manual",
+              "requested_by": "user@example.test", "source": "relay"}
+    code, body = app.handle("POST", "/v1/pipelines/relay", {}, json.dumps(manual).encode(), f"Bearer {RELAY_TOKEN}")
+    req = ops.relayed[-1][0]
+    assert code in (200, 202) and (req.origin, req.requested_by, req.author, req.source) == \
+        ("manual", "relay/user@example.test", "dev-1", "relay")
+    for bad in ("evil", "relay", "x" * 80):
+        app.handle("POST", "/v1/pipelines/relay", {}, json.dumps({**manual, "origin": bad}).encode(), AUTH)
+        assert ops.relayed[-1][0].origin == "", bad                    # nilai lain diabaikan
     assert app.handle("GET", "/v1/pipelines/relay", {}, b"", AUTH)[0] == 400   # bukan id workflow
     relay = f"Bearer {RELAY_TOKEN}"                                # token relay tidak bisa memanggil API lain
     assert app.handle("POST", "/v1/pipelines", {}, b'{"repo":"svc","ref":"v1"}', relay)[0] == 403
@@ -677,6 +688,15 @@ def test_workflow_mirror_records_stage_changes(env):
     assert all(u.trigger_id == "t-1" for u in MIRRORS[1:])            # id record dipakai ulang
     assert all(u.stages or u.status != MIRRORS[i].status for i, u in enumerate(MIRRORS[1:]))  # tanpa catatan kosong
     assert len(MIRRORS) <= 6
+
+
+def test_workflow_mirror_uses_trigger_origin(env):
+    """Pemicu manual devops-app yang diteruskan saklar (relay + origin=manual) tercatat sebagai manual."""
+    req = PipelineRequest(repo="svc", ref="develop", mirror=True, source="relay", origin="manual",
+                          requested_by="relay/user@example.test")
+    _res, err, _prog = run_pipeline(env, req, build="built")
+    assert err is None and {u.source for u in MIRRORS} == {"manual"}
+    assert MIRRORS[0].requested_by == "relay/user@example.test"
 
 
 def test_workflow_mirror_failure_is_non_fatal_and_retried(env):

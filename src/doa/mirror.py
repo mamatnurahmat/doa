@@ -33,7 +33,9 @@ TRIGGER_STATUS = {"running": "running", "succeeded": "succeeded", "failed": "fai
 STAGE_STATUS = {"pending": "pending", "running": "running", "succeeded": "succeeded", "failed": "failed",
                 "skipped": "skipped", "cancelled": "failed"}
 # sumber pemicu doa → nilai source record pipeline (webhook | action | manual)
-TRIGGER_SOURCE = {"relay": "webhook", "hook": "webhook"}
+# source doa → pilihan `source` di pipeline_trigger (webhook | action | manual). `relay` tanpa origin = push
+# GitHub lewat incoming-webhook; origin dari saklar webhook-trigger (manual/action/webhook) dipakai apa adanya.
+TRIGGER_SOURCE = {"relay": "webhook", "hook": "webhook", "webhook": "webhook", "action": "action", "manual": "manual"}
 
 Http = Callable[..., bytes]
 

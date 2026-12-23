@@ -201,6 +201,9 @@ class PipelineRequest:
     author: str = ""
     commit_msg: str = ""
     delivery_id: str = ""
+    # asal pemicu sebelum saklar engine (relay): manual (user devops-app) | action (CI) | webhook (push);
+    # hanya untuk label `source` di catatan status, tidak mengubah jalannya pipeline
+    origin: str = ""
     # diisi service di sisi server, bukan oleh klien
     gitops_write: bool = False      # False → stage gitops hanya menyusun rencana (dry-run), tanpa menulis
     scan_queue: str = ""
