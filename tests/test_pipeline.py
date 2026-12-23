@@ -194,6 +194,7 @@ def test_api_relay_from_incoming_webhook():
     assert (req.source, req.expect_sha, req.requested_by, req.scan, req.deploy) == \
         ("relay", "bd8439d", "relay/dev-1", True, True)
     assert once is True and req.fail_on == "" and not req.gitops_write
+    assert (req.author, req.commit_msg, req.delivery_id) == ("dev-1", "chore: bump", "d-1")   # untuk catatan status
 
     code, body = app.handle("POST", "/v1/pipelines/relay", {}, b'{"repo":"svc","ref":"develop"}', AUTH)
     assert code == 200 and body["status"] == "duplicate"         # commit sudah sukses → tidak diulang
@@ -360,6 +361,23 @@ async def fake_plan(req: GitopsRequest) -> GitopsResult:
                         if st == "pr-exists" else None)
 
 
+from doa.models import MirrorResult, MirrorUpdate
+
+MIRRORS: list = []
+
+
+@activity.defn(name="mirror_pipeline")
+async def fake_mirror(u: MirrorUpdate) -> MirrorResult:
+    MIRRORS.append(u)
+    if SCENARIO.get("mirror") == "raise":             # PocketBase mati / activity gagal → pipeline tetap jalan
+        raise ApplicationError("pb mati", non_retryable=True)
+    if SCENARIO.get("mirror") == "flaky" and len(MIRRORS) == 1:
+        return MirrorResult(ok=False, error="timeout")
+    ids = dict(u.stage_ids)
+    ids.update({st["stage"]: f"s-{st['stage']}" for st in u.stages})
+    return MirrorResult(ok=True, trigger_id="t-1", stage_ids=ids)
+
+
 @workflow.defn(name="BuildWorkflow")
 class FakeBuild:
     @workflow.run
@@ -435,13 +453,14 @@ def run_pipeline(env, req: PipelineRequest, cancel_after: float = 0, **scenario)
     SCENARIO.clear()
     SCENARIO.update(scenario)
     CALLS.clear()
+    MIRRORS.clear()
     q = f"pipe-{uuid.uuid4().hex[:8]}"
     req.scan_queue = f"{q}-scan"
 
     async def go():
         kw = {"workflow_runner": UnsandboxedWorkflowRunner()}
         async with Worker(e.client, task_queue=q, workflows=[PipelineWorkflow, FakeBuild, FakeGitops],
-                          activities=[fake_resolve, fake_plan], **kw), \
+                          activities=[fake_resolve, fake_plan, fake_mirror], **kw), \
                 Worker(e.client, task_queue=req.scan_queue, workflows=[FakeScan], **kw):
             LAST["id"] = f"pipe-test-{q}"
             h = await e.client.start_workflow(PipelineWorkflow.run, req, id=LAST["id"], task_queue=q)
@@ -628,3 +647,52 @@ def test_relay_dedup_only_skips_succeeded_runs(env):
     assert err is None and loop.run_until_complete(_succeeded(e.client, LAST["id"])) is True
     _, err, _ = run_pipeline(env, PipelineRequest(repo="svc", ref="v3.0.1"), build="fail")
     assert err is not None and loop.run_until_complete(_succeeded(e.client, LAST["id"])) is False
+
+
+# ── catatan status ke PocketBase (STATUS_PB_URL → req.mirror) ──
+def _final(updates) -> dict:
+    out: dict = {}
+    for u in updates:
+        out.update({st["stage"]: st["status"] for st in u.stages})
+    return out
+
+
+def test_workflow_mirror_off_by_default(env):
+    _res, err, _prog = run_pipeline(env, PipelineRequest(repo="svc", ref="v1.0.8"))
+    assert err is None and MIRRORS == []
+
+
+def test_workflow_mirror_records_stage_changes(env):
+    req = PipelineRequest(repo="acme-org/svc", ref="develop", mirror=True, source="relay", author="dev-1",
+                          commit_msg="chore: uji", delivery_id="d-1", requested_by="relay/dev-1")
+    res, err, prog = run_pipeline(env, req, build="built")
+    assert err is None and res.status == "succeeded"
+    first, last = MIRRORS[0], MIRRORS[-1]
+    assert first.status == "running" and first.repo == "svc" and first.sha.startswith("abc1234")
+    assert {st["stage"] for st in first.stages} == {"checkout", "build", "push", "scan", "gitops"}
+    assert {st["stage"]: st["status"] for st in first.stages}["build"] == "running"
+    assert (first.author, first.commit_msg, first.delivery_id, first.source) == ("dev-1", "chore: uji", "d-1", "relay")
+    assert last.status == "succeeded" and last.trigger_id == "t-1"
+    assert _final(MIRRORS) == {s["stage"]: s["status"] for s in prog["stages"]}
+    assert all(u.trigger_id == "t-1" for u in MIRRORS[1:])            # id record dipakai ulang
+    assert all(u.stages or u.status != MIRRORS[i].status for i, u in enumerate(MIRRORS[1:]))  # tanpa catatan kosong
+    assert len(MIRRORS) <= 6
+
+
+def test_workflow_mirror_failure_is_non_fatal_and_retried(env):
+    res, err, _ = run_pipeline(env, PipelineRequest(repo="svc", ref="v1.0.8", mirror=True), mirror="raise")
+    assert err is None and res.status == "succeeded" and len(MIRRORS) >= 2
+    res, err, prog = run_pipeline(env, PipelineRequest(repo="svc", ref="v1.0.8", mirror=True), mirror="flaky")
+    assert err is None
+    assert {st["stage"] for st in MIRRORS[1].stages} >= {"checkout"}   # catatan gagal → dikirim ulang
+    assert _final(MIRRORS) == {s["stage"]: s["status"] for s in prog["stages"]}
+
+
+def test_workflow_mirror_final_status_on_failure_and_cancel(env):
+    _, err, _ = run_pipeline(env, PipelineRequest(repo="svc", ref="v1.0.9", mirror=True), build="fail")
+    assert err is not None and MIRRORS[-1].status == "failed" and "Dockerfile rusak" in MIRRORS[-1].error
+    assert _final(MIRRORS)["build"] == "failed" and _final(MIRRORS)["gitops"] == "skipped"
+    _, _, prog = run_pipeline(env, PipelineRequest(repo="svc", ref="v4.0.1", mirror=True), cancel_after=1,
+                              scan="hang")
+    assert prog["status"] == "cancelled" and MIRRORS[-1].status == "cancelled"
+    assert _final(MIRRORS)["scan"] == "cancelled"

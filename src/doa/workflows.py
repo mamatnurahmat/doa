@@ -6,7 +6,7 @@ Langkah: resolve_source → check_image → cloud_build (default) atau local_bui
 
 PipelineWorkflow — pipeline end-to-end native Temporal: checkout → build → push → scan → gitops, memakai
 BuildWorkflow, DevSecOpsWorkflow, dan GitopsWorkflow sebagai child. Status per stage lewat query `progress`.
-Tidak bergantung pada pipeline lama (Tekton/webhook-trigger/PocketBase pipeline_*).
+Tidak bergantung pada pipeline lama; status bisa dicatat ke PocketBase (STATUS_PB_URL, best-effort, mirror.py).
 
 GitopsWorkflow — update tag image di repo GitOps (mapping PocketBase): push langsung atau branch + PR, tidak
 pernah merge. Dipicu `doa gitops deploy` atau `doa build --deploy` (child async setelah image tersedia).
@@ -41,12 +41,15 @@ with workflow.unsafe.imports_passed_through():
     )
     from .gitops import PROBLEM as GITOPS_PROBLEM
     from .gitops import gitops_plan, gitops_update
+    from .mirror import mirror_pipeline
     from .models import (
         BuildRequest,
         BuildResult,
         BuildSpec,
         GitopsRequest,
         GitopsResult,
+        MirrorResult,
+        MirrorUpdate,
         PipelineRequest,
         PipelineResult,
         PublishRequest,
@@ -78,6 +81,9 @@ GITOPS_CHILD_PATCH = "doa-gitops-child-v1"
 # Batal saat build: tunggu activity benar-benar berhenti (proses buildx di-kill) lalu workflow CANCELED.
 # Run lama (tanpa marker) tetap memakai perilaku lama saat replay.
 BUILD_CANCEL_PATCH = "doa-build-cancel-v1"
+# Catatan status ke PocketBase (STATUS_PB_URL, 0.8.0). Run lama tanpa marker tidak memanggil activity saat replay.
+MIRROR_PATCH = "doa-pipeline-mirror-v1"
+MIRROR_RETRY = RetryPolicy(maximum_attempts=2, initial_interval=timedelta(seconds=2))
 # 409 (file berubah di antara baca & tulis) / 5xx GitHub → ulang dari baca; izin/konfigurasi → gagal permanen
 GITOPS_RETRY = RetryPolicy(maximum_attempts=4, initial_interval=timedelta(seconds=10),
                            non_retryable_error_types=["GitopsWriteDisabled", "GitopsRequestError", "ConfigError",
@@ -412,6 +418,9 @@ class PipelineWorkflow:
         self._stages = initial_stages()
         self._active = ""                   # child yang sedang ditunggu (untuk tail log di `doa follow`)
         self._warnings: list[str] = []
+        self._mirror_sent: dict[str, tuple] = {}     # stage → (status, note) yang sudah tercatat di PocketBase
+        self._mirror_status = ""
+        self._mirror_ids: dict = {"trigger": "", "stages": {}}
 
     @workflow.query
     def progress(self) -> dict:
@@ -453,6 +462,34 @@ class PipelineWorkflow:
     def _memo(self, outcome: str, **extra) -> None:
         workflow.upsert_memo({"outcome": outcome, "stages": summary(self._stages), **extra})
 
+    async def _mirror(self, req: PipelineRequest, status: str = "running") -> None:
+        """Catat stage yang berubah ke PocketBase (STATUS_PB_URL). Best-effort: gagal → dicoba di catatan
+        berikutnya; tidak pernah menggagalkan pipeline. Pembatalan tetap diteruskan."""
+        if not req.mirror or not workflow.patched(MIRROR_PATCH):
+            return
+        sha = self._sha or req.expect_sha
+        changed = [st for st in self._stages if self._mirror_sent.get(st["stage"]) != (st["status"], st["note"])]
+        if not sha or (not changed and status == self._mirror_status):
+            return
+        info = workflow.info()
+        u = MirrorUpdate(workflow_id=info.workflow_id, repo=req.repo.split("/")[-1], ref=req.ref, sha=sha,
+                         status=status, source=req.source, requested_by=req.requested_by, author=req.author,
+                         commit_msg=req.commit_msg, delivery_id=req.delivery_id, error=self._error,
+                         started=info.start_time.isoformat(), stages=[dict(st) for st in changed],
+                         trigger_id=self._mirror_ids["trigger"], stage_ids=dict(self._mirror_ids["stages"]))
+        try:
+            r: MirrorResult = await workflow.execute_activity(
+                mirror_pipeline, u, start_to_close_timeout=timedelta(seconds=45), retry_policy=MIRROR_RETRY)
+        except ActivityError as e:
+            if _is_cancel(e):
+                raise asyncio.CancelledError from None
+            return
+        self._mirror_ids["trigger"] = r.trigger_id or self._mirror_ids["trigger"]
+        self._mirror_ids["stages"].update({k: v for k, v in r.stage_ids.items() if v})
+        if r.ok:
+            self._mirror_sent.update({st["stage"]: (st["status"], st["note"]) for st in changed})
+            self._mirror_status = status
+
     @workflow.run
     async def run(self, req: PipelineRequest) -> PipelineResult:
         info = workflow.info()
@@ -476,6 +513,7 @@ class PipelineWorkflow:
             # ── build + push: child BuildWorkflow (image sudah ada → dilewati) ──
             build_id = f"build-{src.repo}-{src.ref_id}"
             self._start("build", build_id)
+            await self._mirror(req)
             self._active = build_id
             try:
                 b: BuildResult = await workflow.execute_child_workflow(
@@ -508,6 +546,7 @@ class PipelineWorkflow:
                              if b.after else "", digest=b.after.digest if b.after else "")
             if b.ref_moved:
                 self._warnings.append("ref bergeser selama build (konteks build memakai nama ref)")
+            await self._mirror(req)
 
             # ── scan: child DevSecOpsWorkflow, paralel dengan gitops (gerbang fail_on → ditunggu dulu) ──
             scan_id = f"scan-{src.repo}-{src.ref_id}"
@@ -534,10 +573,12 @@ class PipelineWorkflow:
                     scan_handle = None
 
             # ── gitops: rencana dulu (no-route → dilewati), tulis hanya bila GITOPS_WRITE=true ──
+            await self._mirror(req)
             if deploy_mode == "off":
                 self._finish("gitops", "skipped", "tidak diminta (--no-deploy)")
             else:
                 await self._gitops(req, src, wf_id, res)
+            await self._mirror(req)
 
             if scan_handle is not None:
                 await self._await_scan(scan_handle, gate=False)
@@ -547,14 +588,17 @@ class PipelineWorkflow:
             self._skip_rest(f"dilewati: {e}"[:200])
             self._status = "failed"
             self._memo("failed", detail=self._error[:200])
+            await self._mirror(req, "failed")
             raise ApplicationError(self._error, {"stages": self._stages}, type="PipelineFailed",
                                    non_retryable=True) from None
         except asyncio.CancelledError:
             self._cancelled()
+            await self._mirror_cancelled(req)
             raise
         except ActivityError as e:
             if _is_cancel(e):
                 self._cancelled()
+                await self._mirror_cancelled(req)
                 raise asyncio.CancelledError from None
             self._error = _cause(e)
             failed = next((s["stage"] for s in self._stages if s["status"] == "running"), "")
@@ -563,6 +607,7 @@ class PipelineWorkflow:
             self._skip_rest(f"dilewati: {failed} gagal")
             self._status = "failed"
             self._memo("failed", detail=self._error[:200])
+            await self._mirror(req, "failed")
             raise ApplicationError(f"{failed or 'pipeline'} gagal: {self._error}", type="PipelineFailed",
                                    non_retryable=True) from None
 
@@ -570,7 +615,15 @@ class PipelineWorkflow:
         res.status, res.stages, res.warnings = "succeeded", self._stages, self._warnings
         self._memo("succeeded", gitops=self._st("gitops")["meta"].get("result", ""),
                    pr=self._st("gitops")["meta"].get("url", ""))
+        await self._mirror(req, "succeeded")
         return res
+
+    async def _mirror_cancelled(self, req: PipelineRequest) -> None:
+        """Catatan terakhir setelah pembatalan; pembatalan kedua saat mencatat diabaikan."""
+        try:
+            await self._mirror(req, "cancelled")
+        except asyncio.CancelledError:
+            pass
 
     def _cancelled(self) -> None:
         self._error = "dibatalkan"
