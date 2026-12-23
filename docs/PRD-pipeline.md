@@ -1,6 +1,6 @@
 # PRD — doa pipeline (CI/CD end-to-end native Temporal)
 
-Status: **v0.6.2**, fase 1 (opt-in, manual/API). Dokumen ini menjelaskan `PipelineWorkflow`. Workflow ini menjalankan
+Status: **v0.7.0**, fase 1 (opt-in, manual/API) + relay dari pipeline lama lewat saklar engine per repo (§4a). Dokumen ini menjelaskan `PipelineWorkflow`. Workflow ini menjalankan
 seluruh alur CI/CD sebagai satu workflow Temporal: checkout → build → push → scan → gitops.
 
 ## 1. Latar belakang & tujuan
@@ -113,11 +113,45 @@ outcome, stages` (ringkas: `checkout:ok build:skip …`), `gitops`, `pr`, `reque
   bisa dijangkau GitHub (aturan WAF/gateway). Webhook lama tidak perlu diubah: pindahkan per repo, lalu matikan
   pemicu lama untuk repo itu.
 
+## 4a. Relay dari pipeline lama (saklar engine per repo, v0.7.0)
+
+Cara pindah bertahap tanpa memasang webhook baru: receiver webhook lama tetap menerima push GitHub (HMAC,
+pencatatan commit), lalu me-relay payload yang sama ke engine yang dipilih **per repo**. Pemilihan engine
+berada di luar doa: tabel saklar `{repo → legacy|doa}` (default `*`) dan gateway yang memetakan
+`/<switch>/<engine>/trigger` → backend. Rollback 1 repo = ubah tabel; rollback semua = ubah mapping gateway
+`doa → legacy`.
+
+`POST /v1/pipelines/relay` (Bearer):
+
+| Body (format relay lama) | Arti |
+|---|---|
+| `repo`, `ref` (wajib) | nama repo tanpa org, branch/tag |
+| `sha` | sha pemicu (7–40 hex); beda dengan hasil resolve → peringatan, bukan galat |
+| `author` | dicatat sebagai `requested_by = <nama token>/<author>` bila valid |
+| `delivery_id` | diteruskan di respons |
+| `force` | `true` = jalankan lagi walau commit sudah sukses |
+
+| Respons | Kapan |
+|---|---|
+| 200 `skipped` | `main`/`master` (rilis produksi lewat tag, sama dengan pipeline lama) |
+| 200 `duplicate` | pipeline commit ini sudah `COMPLETED` (redelivery webhook / pemicu ganda) |
+| 202 `running` | run untuk commit ini masih berjalan (id workflow per commit, policy FAIL) |
+| 202 `started` | pipeline baru (`source=relay`; scan + deploy default, mode & platform default server) |
+| 400 / 404 / 409 | validasi, repo/ref tidak ada, konflik |
+
+- **Dedup.** `start_pipeline(..., once=True)` mengecek status run terakhir id `pipe-…`: hanya `COMPLETED` yang
+  dilewati; gagal/dibatalkan/tidak ada → jalan lagi. Pemicu ganda (webhook + CI action) untuk commit yang sama
+  menjadi satu workflow.
+- **Token sempit.** Entri `API_TOKENS` bernama `relay` hanya diterima di endpoint ini; endpoint lain menjawab 403.
+  Nilainya boleh sama dengan token relay pipeline lama, sehingga gateway cukup meneruskan header Authorization.
+- **Pipeline lama tidak ikut jalan** untuk repo ber-engine doa (receiver tidak me-relay ke backend lama), jadi
+  tidak ada build/scan/PR ganda.
+
 ## 5. Isolasi dari pipeline lama
 
 | Aspek | Pipeline lama | doa pipeline |
 |---|---|---|
-| Pemicu | webhook ke receiver lama | CLI/API doa; webhook doa sendiri (nonaktif default) |
+| Pemicu | webhook ke receiver lama | CLI/API doa; relay receiver lama via saklar per repo (§4a); webhook doa sendiri (nonaktif default) |
 | Status | tabel status + watcher | Temporal (history, memo, query) |
 | Build | PipelineRun | `BuildWorkflow` (melewati image yang sudah ada, tidak menimpa) |
 | GitOps | layanan GitOps lama | `gitops_plan`/`GitopsWorkflow` (rencana saja sampai `GITOPS_WRITE=true`) |
@@ -184,7 +218,7 @@ Bug yang ditemukan dan diperbaiki dari uji ini:
 1. **UI.** Tampilkan daftar `/v1/pipelines` dan status per stage di dashboard (perlu token baca/akses gateway
    untuk UI).
 2. **Pilot.** Aktifkan `GITOPS_WRITE` di worker dan API dengan token bot, lalu pilot 2–3 repo lewat CLI/API.
-3. **Webhook doa.** Aktifkan webhook doa per repo, matikan pemicu lama untuk repo tersebut, dan pantau satu
-   minggu.
+3. **Saklar per repo (v0.7.0).** Pindahkan repo pilot lewat saklar engine (§4a) dan pantau satu minggu; webhook
+   doa sendiri (§4) tetap opsi bila receiver lama akan dipensiunkan.
 4. **Stage CD read-only** (`sync`/`rollout`): amati health dan sinkronisasi ArgoCD serta image live setelah PR
    di-merge, tanpa sync otomatis ke production.

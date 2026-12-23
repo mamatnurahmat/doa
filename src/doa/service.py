@@ -194,7 +194,7 @@ async def start_gitops(client, req: GitopsRequest) -> dict:
 
 
 # ───────────────────────── pipeline end-to-end ─────────────────────────
-async def start_pipeline(client, req: PipelineRequest, *, retry_of: str = "") -> dict:
+async def start_pipeline(client, req: PipelineRequest, *, retry_of: str = "", once: bool = False) -> dict:
     """Mulai PipelineWorkflow (async). Pipeline commit yang sama sedang berjalan → kembalikan run itu.
     Mode stage gitops ditentukan server (GITOPS_WRITE), bukan klien."""
     from temporalio.common import WorkflowIDConflictPolicy, WorkflowIDReusePolicy
@@ -209,6 +209,11 @@ async def start_pipeline(client, req: PipelineRequest, *, retry_of: str = "") ->
     req = dataclasses.replace(req, gitops_write=s.gitops_write, scan_queue=s.scan_queue)
     wf_id = pipeline_id(src.repo, src.ref, src.ref_id)
     deploy_mode = "off" if not req.deploy else ("write" if req.gitops_write else "plan")
+    if once and await _succeeded(client, wf_id):
+        # Pemicu ulang untuk commit yang sudah sukses (webhook redelivery, relay ganda) → tidak diulang.
+        return {"workflow_id": wf_id, "run_id": "", "started": False, "duplicate": True, "image": src.image,
+                "repo": src.full_repo, "ref": src.ref, "sha": src.sha, "deploy_mode": deploy_mode,
+                "source": req.source, "requested_by": req.requested_by, "retry_of": retry_of, "warnings": []}
     memo = {"repo": src.full_repo, "ref": src.ref, "sha": src.sha, "image": src.image, "kind": "pipeline",
             "source": req.source, "requested_by": req.requested_by, "deploy_mode": deploy_mode,
             "request": dataclasses.asdict(req), "retry_of": retry_of}
@@ -228,6 +233,20 @@ async def start_pipeline(client, req: PipelineRequest, *, retry_of: str = "") ->
             "repo": src.full_repo, "ref": src.ref, "sha": src.sha, "deploy_mode": deploy_mode,
             "scan": req.scan and "scan" not in req.skip, "skip": req.skip, "source": req.source,
             "requested_by": req.requested_by, "retry_of": retry_of, "warnings": warn}
+
+
+async def _succeeded(client, wf_id: str) -> bool:
+    """True bila run terakhir workflow id ini sudah COMPLETED (bukan gagal/dibatalkan/berjalan)."""
+    from temporalio.client import WorkflowExecutionStatus
+    from temporalio.service import RPCError, RPCStatusCode
+
+    try:
+        desc = await client.get_workflow_handle(wf_id).describe()
+    except RPCError as e:
+        if e.status == RPCStatusCode.NOT_FOUND:
+            return False
+        raise
+    return desc.status == WorkflowExecutionStatus.COMPLETED
 
 
 async def retry_pipeline(client, workflow_id: str, requested_by: str = "") -> dict:
