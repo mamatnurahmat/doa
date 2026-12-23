@@ -1,6 +1,6 @@
 # PRD — doa pipeline (CI/CD end-to-end native Temporal)
 
-Status: **v0.7.0**, fase 1 (opt-in, manual/API) + relay dari pipeline lama lewat saklar engine per repo (§4a). Dokumen ini menjelaskan `PipelineWorkflow`. Workflow ini menjalankan
+Status: **v0.8.0**, fase 1 (opt-in, manual/API) + relay dari pipeline lama lewat saklar engine per repo (§4a) + catatan status ke PocketBase (§4b). Dokumen ini menjelaskan `PipelineWorkflow`. Workflow ini menjalankan
 seluruh alur CI/CD sebagai satu workflow Temporal: checkout → build → push → scan → gitops.
 
 ## 1. Latar belakang & tujuan
@@ -147,12 +147,35 @@ berada di luar doa: tabel saklar `{repo → legacy|doa}` (default `*`) dan gatew
 - **Pipeline lama tidak ikut jalan** untuk repo ber-engine doa (receiver tidak me-relay ke backend lama), jadi
   tidak ada build/scan/PR ganda.
 
+## 4b. Catatan status ke PocketBase (opsional, v0.8.0)
+
+Supaya dashboard yang sudah membaca tabel status pipeline lama bisa menampilkan pipeline doa di daftar yang
+sama, `PipelineWorkflow` dapat mencatat statusnya ke PocketBase. Aktif bila `STATUS_PB_URL` diisi
+(`service.start_pipeline` mengisi `PipelineRequest.mirror`).
+
+- **Kapan.** Activity `mirror_pipeline` dipanggil saat build dimulai, setelah build/push, sebelum dan sesudah
+  gitops, lalu sekali di akhir (`succeeded` / `failed` / `cancelled`). Hanya stage yang berubah yang dikirim;
+  id record disimpan di state workflow sehingga update berikutnya cukup satu PATCH per record.
+- **Record pipeline** (`STATUS_PB_TRIGGERS`, default `pipeline_trigger`): `dedup_key = doa:<workflow id>`,
+  `pipelinerun_name = <workflow id>`, `source` webhook (relay/hook) atau manual, `status`
+  running → succeeded/failed (dibatalkan = failed + `error_message: dibatalkan`), author/commit_msg/delivery_id
+  dari pemicu relay.
+- **Record stage** (`STATUS_PB_STAGES`, default `pipeline_stage`): kunci `pipelinerun_name + stage`,
+  `source = doa`, `meta.engine = doa`, `meta.workflow_id` = child (build-/scan-/gitops-…), durasi detik bulat.
+- **Best-effort.** Activity tidak pernah melempar error (gagal → `ok=false`, stage dikirim ulang di catatan
+  berikutnya); timeout/PocketBase mati tidak menggagalkan pipeline. Pembatalan tetap diteruskan.
+- **Replay aman.** Dibungkus `workflow.patched("doa-pipeline-mirror-v1")`; run lama tidak memanggil activity.
+- **Login opsional.** `STATUS_PB_IDENTITY` + `STATUS_PB_PASSWORD` (collection `STATUS_PB_AUTH_COLLECTION`,
+  default `_superusers`) bila rule collection butuh login; token di-cache 10 menit.
+- Prefix `doa:` pada dedup_key tidak pernah bentrok dengan kunci dedup pipeline lama (`<repo>:<sha7>[:<ref>]`),
+  sehingga catatan doa tidak membuat pemicu lama menganggap commit sudah diproses.
+
 ## 5. Isolasi dari pipeline lama
 
 | Aspek | Pipeline lama | doa pipeline |
 |---|---|---|
 | Pemicu | webhook ke receiver lama | CLI/API doa; relay receiver lama via saklar per repo (§4a); webhook doa sendiri (nonaktif default) |
-| Status | tabel status + watcher | Temporal (history, memo, query) |
+| Status | tabel status + watcher | Temporal (history, memo, query); salinan best-effort ke tabel status bila `STATUS_PB_URL` diisi (§4b) |
 | Build | PipelineRun | `BuildWorkflow` (melewati image yang sudah ada, tidak menimpa) |
 | GitOps | layanan GitOps lama | `gitops_plan`/`GitopsWorkflow` (rencana saja sampai `GITOPS_WRITE=true`) |
 

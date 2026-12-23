@@ -613,6 +613,7 @@ async def cmd_worker(a: argparse.Namespace) -> None:
     from . import scan
     from .activities import ALL
     from .gitops import gitops_plan, gitops_update
+    from .mirror import mirror_pipeline
     from .workflows import BuildWorkflow, DevSecOpsWorkflow, GitopsWorkflow, PipelineWorkflow
 
     s = settings()
@@ -624,7 +625,7 @@ async def cmd_worker(a: argparse.Namespace) -> None:
         queue, wfs, acts = s.scan_queue, [DevSecOpsWorkflow], scan.ALL
     else:
         queue, wfs, acts = (s.task_queue, [BuildWorkflow, GitopsWorkflow, PipelineWorkflow],
-                            [*ALL, gitops_update, gitops_plan])
+                            [*ALL, gitops_update, gitops_plan, mirror_pipeline])
     w = Worker(client, task_queue=queue, workflows=wfs, activities=acts,
                max_concurrent_activities=a.concurrency, graceful_shutdown_timeout=timedelta(seconds=a.grace),
                max_heartbeat_throttle_interval=HEARTBEAT_THROTTLE)

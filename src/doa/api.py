@@ -306,7 +306,9 @@ class App:
             return 200, {**base, "status": "skipped", "reason": f"{ref} tidak di-build (rilis produksi via tag v*)"}
         req = PipelineRequest(repo=repo, ref=ref, expect_sha=str(d.get("sha") or "").lower(), source="relay",
                               mode=self.allowed_modes[0], platform=self.default_platform,
-                              requested_by=self._who({"requested_by": d.get("author")}, who))
+                              requested_by=self._who({"requested_by": d.get("author")}, who),
+                              author=str(d.get("author") or "")[:200], commit_msg=str(d.get("commit_msg") or "")[:500],
+                              delivery_id=base["delivery_id"])
         validate_pipeline(req, allowed_modes=self.allowed_modes, org=self.org)
         out = self.run(self.ops.relay_pipeline(req, d.get("force") is not True))
         if out.get("duplicate"):

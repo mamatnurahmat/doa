@@ -206,7 +206,7 @@ async def start_pipeline(client, req: PipelineRequest, *, retry_of: str = "", on
 
     s = settings()
     src = await asyncio.to_thread(resolve_source_sync, BuildRequest(repo=req.repo, ref=req.ref))
-    req = dataclasses.replace(req, gitops_write=s.gitops_write, scan_queue=s.scan_queue)
+    req = dataclasses.replace(req, gitops_write=s.gitops_write, scan_queue=s.scan_queue, mirror=bool(s.status_pb_url))
     wf_id = pipeline_id(src.repo, src.ref, src.ref_id)
     deploy_mode = "off" if not req.deploy else ("write" if req.gitops_write else "plan")
     if once and await _succeeded(client, wf_id):
