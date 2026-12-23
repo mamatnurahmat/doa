@@ -47,6 +47,9 @@ def test_pb_time_and_fields():
     c = mirror.trigger_fields(replace(u, status="cancelled", source="manual", author=""), "now")
     assert (c["status"], c["error_message"], c["source"], c["author"]) == ("failed", "dibatalkan", "manual",
                                                                            "relay/dev-1")
+    for src, want in (("action", "action"), ("webhook", "webhook"), ("hook", "webhook"), ("retry", "manual"),
+                      ("api", "manual")):
+        assert mirror.trigger_fields(replace(u, source=src), "now")["source"] == want, src
     s = mirror.stage_fields(u, u.stages[0])
     assert (s["stage"], s["phase"], s["seq"], s["status"], s["source"]) == ("checkout", "ci", 1, "succeeded", "doa")
     assert s["duration_sec"] == 3 and isinstance(s["duration_sec"], int) and s["meta"]["engine"] == "doa" and s["meta"]["image_tag"] == "0381069"

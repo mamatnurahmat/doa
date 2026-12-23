@@ -59,6 +59,8 @@ MAX_BODY = 16 * 1024
 HOOK_PATH = "/v1/hooks/github"
 RELAY_PATH = "/v1/pipelines/relay"
 RELAY_SKIP_REFS = ("main", "master")    # sama dengan pipeline lama: rilis produksi lewat tag v*
+# Asal pemicu yang boleh dikirim relay (webhook-trigger: user devops-app / CI / push GitHub).
+RELAY_ORIGINS = ("manual", "action", "webhook")
 RELAY_TOKEN_NAME = "relay"              # token API bernama ini HANYA boleh memanggil POST /v1/pipelines/relay
 HOOK_MAX_BODY = 1024 * 1024          # payload push GitHub bisa besar (daftar commit)
 MIN_TOKEN_LEN = 16
@@ -304,11 +306,12 @@ class App:
         base = {"engine": "doa", "repo": repo, "ref": ref, "delivery_id": str(d.get("delivery_id") or "")[:64]}
         if ref in RELAY_SKIP_REFS:
             return 200, {**base, "status": "skipped", "reason": f"{ref} tidak di-build (rilis produksi via tag v*)"}
+        origin = str(d.get("origin") or "").strip().lower()
         req = PipelineRequest(repo=repo, ref=ref, expect_sha=str(d.get("sha") or "").lower(), source="relay",
                               mode=self.allowed_modes[0], platform=self.default_platform,
-                              requested_by=self._who({"requested_by": d.get("author")}, who),
+                              requested_by=self._who({"requested_by": d.get("requested_by") or d.get("author")}, who),
                               author=str(d.get("author") or "")[:200], commit_msg=str(d.get("commit_msg") or "")[:500],
-                              delivery_id=base["delivery_id"])
+                              delivery_id=base["delivery_id"], origin=origin if origin in RELAY_ORIGINS else "")
         validate_pipeline(req, allowed_modes=self.allowed_modes, org=self.org)
         out = self.run(self.ops.relay_pipeline(req, d.get("force") is not True))
         if out.get("duplicate"):

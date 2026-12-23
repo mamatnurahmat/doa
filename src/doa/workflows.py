@@ -473,7 +473,7 @@ class PipelineWorkflow:
             return
         info = workflow.info()
         u = MirrorUpdate(workflow_id=info.workflow_id, repo=req.repo.split("/")[-1], ref=req.ref, sha=sha,
-                         status=status, source=req.source, requested_by=req.requested_by, author=req.author,
+                         status=status, source=req.origin or req.source, requested_by=req.requested_by, author=req.author,
                          commit_msg=req.commit_msg, delivery_id=req.delivery_id, error=self._error,
                          started=info.start_time.isoformat(), stages=[dict(st) for st in changed],
                          trigger_id=self._mirror_ids["trigger"], stage_ids=dict(self._mirror_ids["stages"]))

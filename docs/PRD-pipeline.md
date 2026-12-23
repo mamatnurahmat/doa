@@ -1,6 +1,6 @@
 # PRD — doa pipeline (CI/CD end-to-end native Temporal)
 
-Status: **v0.8.0**, fase 1 (opt-in, manual/API) + relay dari pipeline lama lewat saklar engine per repo (§4a) + catatan status ke PocketBase (§4b). Dokumen ini menjelaskan `PipelineWorkflow`. Workflow ini menjalankan
+Status: **v0.8.1**, fase 1 (opt-in, manual/API) + relay dari pipeline lama lewat saklar engine per repo (§4a) + catatan status ke PocketBase (§4b). Dokumen ini menjelaskan `PipelineWorkflow`. Workflow ini menjalankan
 seluruh alur CI/CD sebagai satu workflow Temporal: checkout → build → push → scan → gitops.
 
 ## 1. Latar belakang & tujuan
@@ -127,7 +127,9 @@ berada di luar doa: tabel saklar `{repo → legacy|doa}` (default `*`) dan gatew
 |---|---|
 | `repo`, `ref` (wajib) | nama repo tanpa org, branch/tag |
 | `sha` | sha pemicu (7–40 hex); beda dengan hasil resolve → peringatan, bukan galat |
-| `author` | dicatat sebagai `requested_by = <nama token>/<author>` bila valid |
+| `author` | penulis commit; dicatat sebagai `requested_by = <nama token>/<author>` bila valid |
+| `requested_by` | (v0.8.1, opsional) identitas pemicu, mis. user devops-app; menggantikan `author` di `requested_by` |
+| `origin` | (v0.8.1, opsional) asal pemicu sebelum saklar: `manual` (user devops-app), `action` (CI), `webhook` (push). Hanya untuk label `source` di catatan status; nilai lain diabaikan |
 | `delivery_id` | diteruskan di respons |
 | `force` | `true` = jalankan lagi walau commit sudah sukses |
 
@@ -157,7 +159,8 @@ sama, `PipelineWorkflow` dapat mencatat statusnya ke PocketBase. Aktif bila `STA
   gitops, lalu sekali di akhir (`succeeded` / `failed` / `cancelled`). Hanya stage yang berubah yang dikirim;
   id record disimpan di state workflow sehingga update berikutnya cukup satu PATCH per record.
 - **Record pipeline** (`STATUS_PB_TRIGGERS`, default `pipeline_trigger`): `dedup_key = doa:<workflow id>`,
-  `pipelinerun_name = <workflow id>`, `source` webhook (relay/hook) atau manual, `status`
+  `pipelinerun_name = <workflow id>`, `source` = `origin` relay bila ada (manual/action/webhook), selain itu
+  webhook (relay/hook) atau manual, `status`
   running → succeeded/failed (dibatalkan = failed + `error_message: dibatalkan`), author/commit_msg/delivery_id
   dari pemicu relay.
 - **Record stage** (`STATUS_PB_STAGES`, default `pipeline_stage`): kunci `pipelinerun_name + stage`,
