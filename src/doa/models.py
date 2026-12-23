@@ -179,7 +179,7 @@ class GitopsResult:
 # ───────────────────────── Pipeline end-to-end ─────────────────────────
 # Stage sama dengan pipeline CI/CD yang ada (nama & urutan): checkout → build → push → scan → gitops.
 PIPELINE_STAGES = (("checkout", "ci"), ("build", "ci"), ("push", "ci"), ("scan", "ci"), ("gitops", "cd"))
-PIPELINE_SOURCES = ("manual", "api", "hook", "retry")
+PIPELINE_SOURCES = ("manual", "api", "hook", "retry", "relay")
 
 
 @dataclass
@@ -195,7 +195,7 @@ class PipelineRequest:
     platform: str = "linux/amd64"
     build_args: list[str] = field(default_factory=list)
     expect_sha: str = ""            # sha dari pemicu (webhook/CI); beda dengan hasil resolve → peringatan
-    source: str = "manual"          # manual | api | hook | retry
+    source: str = "manual"          # manual | api | hook | retry | relay
     requested_by: str = ""
     # diisi service di sisi server, bukan oleh klien
     gitops_write: bool = False      # False → stage gitops hanya menyusun rencana (dry-run), tanpa menulis

@@ -107,6 +107,7 @@ class FakePipelineOps:
         self.started: list[PipelineRequest] = []
         self.retried: list[tuple[str, str]] = []
         self.cancelled: list[str] = []
+        self.relayed: list[tuple[PipelineRequest, bool]] = []
         self.polls = 0
 
     async def start(self, req):  # build — tidak dipakai di sini
@@ -151,6 +152,15 @@ class FakePipelineOps:
         self.retried.append((wf_id, by))
         return await self.start_pipeline(PipelineRequest(repo="svc", ref="v1.0.0", source="retry", requested_by=by))
 
+    async def relay_pipeline(self, req: PipelineRequest, once: bool) -> dict:
+        self.relayed.append((req, once))
+        out = await self.start_pipeline(req)
+        if req.ref == "develop" and once:              # commit develop ini sudah sukses sebelumnya
+            return {**out, "started": False, "duplicate": True, "run_id": ""}
+        if req.ref == "staging":                        # run untuk commit ini masih berjalan
+            return {**out, "started": False}
+        return out
+
     async def cancel_pipeline(self, wf_id: str) -> dict:
         self.cancelled.append(wf_id)
         return {"workflow_id": wf_id, "run_id": "r", "cancel_requested": True}
@@ -161,11 +171,54 @@ class FakePipelineOps:
 
 def make_app(ops: FakePipelineOps, hook: Hook | None = None) -> App:
     o = Ops(ops.start, ops.status, ops._none, ops._none, start_pipeline=ops.start_pipeline,
-            list_pipelines=ops.list_pipelines, retry_pipeline=ops.retry_pipeline, cancel_pipeline=ops.cancel_pipeline)
-    return App(o, asyncio.run, parse_tokens(f"alice:{TOKEN}"), ("cloud",), "acme-org", "linux/amd64", hook=hook)
+            list_pipelines=ops.list_pipelines, retry_pipeline=ops.retry_pipeline, cancel_pipeline=ops.cancel_pipeline,
+            relay_pipeline=ops.relay_pipeline)
+    return App(o, asyncio.run, parse_tokens(f"alice:{TOKEN},relay:{RELAY_TOKEN}"), ("cloud",), "acme-org",
+               "linux/amd64", hook=hook)
 
 
 AUTH = f"Bearer {TOKEN}"
+RELAY_TOKEN = "relay-token-0123456789"
+
+
+def test_api_relay_from_incoming_webhook():
+    """Payload persis seperti incoming-webhook → webhook-trigger /trigger, dikirim lewat saklar KrakenD."""
+    ops = FakePipelineOps()
+    app = make_app(ops)
+    hook = {"repo": "svc", "ref": "v1.0.1", "sha": "BD8439D", "source": "webhook", "delivery_id": "d-1",
+            "author": "dev-1", "commit_msg": "chore: bump"}
+    assert app.handle("POST", "/v1/pipelines/relay", {}, json.dumps(hook).encode(), "")[0] == 401
+    code, body = app.handle("POST", "/v1/pipelines/relay", {}, json.dumps(hook).encode(), f"Bearer {RELAY_TOKEN}")
+    assert code == 202 and body["status"] == "started" and body["engine"] == "doa" and body["delivery_id"] == "d-1"
+    req, once = ops.relayed[0]
+    assert (req.source, req.expect_sha, req.requested_by, req.scan, req.deploy) == \
+        ("relay", "bd8439d", "relay/dev-1", True, True)
+    assert once is True and req.fail_on == "" and not req.gitops_write
+
+    code, body = app.handle("POST", "/v1/pipelines/relay", {}, b'{"repo":"svc","ref":"develop"}', AUTH)
+    assert code == 200 and body["status"] == "duplicate"         # commit sudah sukses → tidak diulang
+    code, body = app.handle("POST", "/v1/pipelines/relay", {}, b'{"repo":"svc","ref":"develop","force":true}',
+                            AUTH)
+    assert code == 202 and body["status"] == "started" and ops.relayed[-1][1] is False   # force → paksa ulang
+    code, body = app.handle("POST", "/v1/pipelines/relay", {}, b'{"repo":"svc","ref":"staging"}', AUTH)
+    assert code == 202 and body["status"] == "running"
+
+    n = len(ops.relayed)
+    for ref in ("main", "master"):                                 # sama dengan pipeline lama: tidak di-build
+        code, body = app.handle("POST", "/v1/pipelines/relay", {}, json.dumps({"repo": "svc", "ref": ref}).encode(),
+                                AUTH)
+        assert code == 200 and body["status"] == "skipped"
+    assert len(ops.relayed) == n
+    assert app.handle("POST", "/v1/pipelines/relay", {}, b'{"repo":"svc"}', AUTH)[0] == 400
+    assert app.handle("POST", "/v1/pipelines/relay", {}, b'{"repo":"../x","ref":"develop"}', AUTH)[0] == 400
+    code, body = app.handle("POST", "/v1/pipelines/relay", {}, b'{"repo":"svc","ref":"v1","author":"a b;"}', AUTH)
+    assert code == 202 and ops.relayed[-1][0].requested_by == "alice"   # author tidak valid → diabaikan
+    assert app.handle("GET", "/v1/pipelines/relay", {}, b"", AUTH)[0] == 400   # bukan id workflow
+    relay = f"Bearer {RELAY_TOKEN}"                                # token relay tidak bisa memanggil API lain
+    assert app.handle("POST", "/v1/pipelines", {}, b'{"repo":"svc","ref":"v1"}', relay)[0] == 403
+    assert app.handle("GET", "/v1/pipelines", {}, b"", relay)[0] == 403
+    assert app.handle("POST", "/v1/pipelines/pipe-svc-v1.0.0/cancel", {}, b"", relay)[0] == 403
+    assert app.handle("GET", "/healthz", {}, b"", relay)[0] == 200
 
 
 def test_api_pipeline_routes():
@@ -374,6 +427,9 @@ def env():
     loop.close()
 
 
+LAST: dict[str, str] = {}
+
+
 def run_pipeline(env, req: PipelineRequest, cancel_after: float = 0, **scenario):
     loop, e = env
     SCENARIO.clear()
@@ -387,7 +443,8 @@ def run_pipeline(env, req: PipelineRequest, cancel_after: float = 0, **scenario)
         async with Worker(e.client, task_queue=q, workflows=[PipelineWorkflow, FakeBuild, FakeGitops],
                           activities=[fake_resolve, fake_plan], **kw), \
                 Worker(e.client, task_queue=req.scan_queue, workflows=[FakeScan], **kw):
-            h = await e.client.start_workflow(PipelineWorkflow.run, req, id=f"pipe-test-{q}", task_queue=q)
+            LAST["id"] = f"pipe-test-{q}"
+            h = await e.client.start_workflow(PipelineWorkflow.run, req, id=LAST["id"], task_queue=q)
             if cancel_after:
                 for _ in range(200):                 # tunggu sampai pipeline menunggu scan, lalu batalkan
                     if (await h.query("progress")).get("active_child", "").startswith("scan-"):
@@ -559,3 +616,15 @@ def test_workflow_scan_without_results_is_not_reported_as_zero(env):
     st = _stages(prog)
     assert st["scan"]["status"] == "succeeded" and "⚠ gagal: trivy-image" in st["scan"]["note"]
     assert st["scan"]["meta"]["failed_scanners"] == ["trivy-image"]
+
+
+def test_relay_dedup_only_skips_succeeded_runs(env):
+    """`once` (relay) hanya melewati commit yang pipeline-nya sudah sukses; gagal/tidak ada → jalan lagi."""
+    from doa.service import _succeeded
+
+    loop, e = env
+    assert loop.run_until_complete(_succeeded(e.client, "pipe-belum-ada-1")) is False
+    _, err, _ = run_pipeline(env, PipelineRequest(repo="svc", ref="v3.0.0"))
+    assert err is None and loop.run_until_complete(_succeeded(e.client, LAST["id"])) is True
+    _, err, _ = run_pipeline(env, PipelineRequest(repo="svc", ref="v3.0.1"), build="fail")
+    assert err is not None and loop.run_until_complete(_succeeded(e.client, LAST["id"])) is False
