@@ -453,6 +453,7 @@ Hal yang perlu diketahui:
 | Ubah nilai untuk satu perintah saja | `doa -c BUILD_MEMORY=8g build …` |
 | Cek kesiapan | `doa doctor` |
 | Perkiraan pemakaian & kuota Docker Build Cloud | `doa quota` |
+| Status aplikasi ArgoCD (opsional, butuh `DOA_ARGOCD_URL` + `DOA_ARGOCD_TOKEN`) | `doa argocd app list`, `doa argocd app get APP` |
 | DevSecOps scan (Trivy + Semgrep) sebuah branch / tag | `doa scan REPO REF --follow` |
 | Build lalu langsung scan | `doa build REPO REF --scan --follow` |
 | Hanya sebagian scanner | `doa scan REPO REF --only trivy-fs,semgrep` |
