@@ -121,7 +121,9 @@ KEYS: list[Key] = [
     Key("STATUS_PB_AUTH_COLLECTION", "_superusers", "pipeline", "collection auth akun STATUS_PB_IDENTITY"),
     Key("DOA_ARGOCD_URL", "", "argocd", "URL ArgoCD termasuk sub-path, mis. https://<host>/argocd"),
     Key("DOA_ARGOCD_IN_CLUSTER", "in-cluster", "argocd", "nama context cluster tempat ArgoCD berjalan (in-cluster)"),
-    Key("DOA_ARGOCD_TOKEN", "", "argocd", "token API akun read-only ArgoCD (hanya dipakai di mesin ini, tidak "
+    Key("DOA_ARGOCD_ACCOUNT", "", "argocd", "akun ArgoCD read-only yang tokennya diterbitkan `doa argocd login` "
+        "(kosong = simpan sesi login sendiri)"),
+    Key("DOA_ARGOCD_TOKEN", "", "argocd", "token API ArgoCD, diisi `doa argocd login` (hanya dipakai di mesin ini, tidak "
         "dikirim ke Temporal / doa api)", secret=True),
 ]
 CLIENT_REQUIRED = ("DOA_API_URL", "DOA_API_TOKEN")

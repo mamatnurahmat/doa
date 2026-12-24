@@ -212,7 +212,7 @@ def server():
 def test_http_errors_and_redirect(server):
     c, seen = server
     for path, text in (("/redir", "ditolak agar token"), (argocd.APPS + "/hilang", "tidak ada atau token"),
-                       ("/waf", "proxy/WAF"), ("/exp", "perbarui DOA_ARGOCD_TOKEN"), ("/html", "bukan JSON")):
+                       ("/waf", "proxy/WAF"), ("/exp", "doa argocd login"), ("/html", "bukan JSON")):
         with pytest.raises(ApiError, match=text):
             c.get(path)
     assert "/tujuan" not in [p for p, _ in seen]

@@ -55,10 +55,14 @@ class ArgoClient:
         self.timeout = timeout
         self._opener = urllib.request.build_opener(_NoRedirect)
 
-    def _open(self, path: str, query: dict | None, timeout: float | None):
+    def _open(self, path: str, query: dict | None, timeout: float | None, body: dict | None = None):
         url = self.base + path + (("?" + urllib.parse.urlencode(query)) if query else "")
-        req = urllib.request.Request(url, headers={
-            "User-Agent": f"doa/{__version__}", "Accept": "application/json", "Authorization": f"Bearer {self.token}"})
+        headers = {"User-Agent": f"doa/{__version__}", "Accept": "application/json"}
+        if self.token:
+            headers["Authorization"] = f"Bearer {self.token}"
+        if body is not None:
+            headers["Content-Type"] = "application/json"
+        req = urllib.request.Request(url, headers=headers, data=None if body is None else json.dumps(body).encode())
         try:
             return self._opener.open(req, timeout=timeout or self.timeout)
         except urllib.error.HTTPError as e:
@@ -66,9 +70,14 @@ class ArgoClient:
         except (urllib.error.URLError, OSError) as e:
             raise ApiError(0, f"tidak bisa menghubungi {self.base}: {getattr(e, 'reason', e)} (VPN aktif?)") from None
 
-    def get(self, path: str, query: dict | None = None, timeout: float | None = None) -> Any:
+    def post(self, path: str, body: dict) -> Any:
+        """Hanya untuk login dan penerbitan token (argocd_login)."""
+        return self.get(path, body=body)
+
+    def get(self, path: str, query: dict | None = None, timeout: float | None = None,
+            body: dict | None = None) -> Any:
         try:
-            with self._open(path, query, timeout) as r:
+            with self._open(path, query, timeout, body) as r:
                 raw = r.read()
         except OSError as e:
             raise ApiError(0, f"koneksi terputus: {e}") from None
@@ -112,7 +121,7 @@ def _explain(code: int, raw: bytes, path: str) -> str:
     except (ValueError, AttributeError):
         msg = "balasan bukan dari ArgoCD (diblok proxy/WAF atau di luar VPN?)"
     if code == 401:
-        return f"token ditolak atau kedaluwarsa; perbarui DOA_ARGOCD_TOKEN ({msg})"
+        return f"token ArgoCD ditolak atau kedaluwarsa; jalankan `doa argocd login` ({msg or 'tanpa keterangan'})"
     if code == 403 and path.startswith(APPS + "/") and "permission denied" in msg:
         return "aplikasi tidak ada atau token tidak berhak melihatnya (ArgoCD membalas sama untuk keduanya)"
     if 300 <= code < 400:
@@ -127,11 +136,18 @@ def app_path(name: str) -> str:
     return f"{APPS}/{name}"
 
 
-def client() -> ArgoClient:
+def base_url() -> str:
     url = config.values().get("DOA_ARGOCD_URL", "").strip()
     if not url:
         raise config.ConfigError("DOA_ARGOCD_URL kosong: `doa config set DOA_ARGOCD_URL=https://<host>/argocd`")
-    return ArgoClient(url, config.secret("DOA_ARGOCD_TOKEN").strip())
+    return url
+
+
+def client() -> ArgoClient:
+    url, token = base_url(), config.values().get("DOA_ARGOCD_TOKEN", "").strip()
+    if not token:
+        raise ApiError(401, "token ArgoCD belum ada; jalankan `doa argocd login`")
+    return ArgoClient(url, token)
 
 
 def token_expiry(token: str) -> float | None:
@@ -381,8 +397,11 @@ def _app_wait(a: argparse.Namespace, c: ArgoClient) -> int:
 def add_parser(sub) -> None:
     js = argparse.ArgumentParser(add_help=False)
     js.add_argument("--json", action="store_true", help="keluaran JSON")
-    p = sub.add_parser("argocd", help="ArgoCD lewat API + token (hanya baca): app list/get/diff/history/logs/wait")
+    p = sub.add_parser("argocd", help="ArgoCD lewat API + token (hanya baca): app list/get/diff/history/logs/wait, login")
     s = p.add_subparsers(dest="acmd", required=True)
+    from . import argocd_login
+
+    argocd_login.add_parser(s)
     app = s.add_parser("app", help="aplikasi").add_subparsers(dest="appcmd", required=True)
 
     def cmd(name: str, fn, help_: str):
@@ -411,13 +430,28 @@ def add_parser(sub) -> None:
     x.add_argument("--interval", type=float, default=5.0, help="jeda cek dalam detik (default 5)")
 
 
-def run(a: argparse.Namespace) -> int:
+def _run_app(a: argparse.Namespace) -> int:
     c = client()
     exp, warn = expiry_text(c.token)
+    if exp.startswith("kedaluwarsa"):
+        raise ApiError(401, f"token ArgoCD {exp}; jalankan `doa argocd login`")
     if warn:
-        print(f"⚠ token ArgoCD {exp}", file=sys.stderr)
+        print(f"⚠ token ArgoCD {exp}; perbarui dengan `doa argocd login`", file=sys.stderr)
+    return a.afn(a, c)
+
+
+def run(a: argparse.Namespace) -> int:
+    from . import argocd_login
+
     try:
-        return a.afn(a, c)
+        if a.acmd == "login":
+            return a.login(a)
+        try:
+            return _run_app(a)
+        except ApiError as e:
+            if e.status != 401 or not argocd_login.offer(e.message):
+                raise
+        return _run_app(a)                       # token baru tersimpan: ulangi sekali
     except KeyboardInterrupt:
         return 130
     except BrokenPipeError:                      # keluaran dipotong, mis. `| head`

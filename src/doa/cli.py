@@ -16,6 +16,7 @@ Konfigurasi: ~/.doa/.env (inline, satu file) · override sekali jalan: doa -c KE
                                            checkout → build → push → scan → gitops
   doa pipeline list|status|retry|cancel    daftar / status per stage / ulangi / batalkan (id pipe-…)
   doa argocd app list|get|diff|history|logs|wait   ArgoCD lewat API + token (hanya baca)
+  doa argocd login                         login ulang lewat SSO browser, token diperbarui otomatis
 
 Mode klien: isi DOA_API_URL + DOA_API_TOKEN → build/follow/status/list/quota lewat HTTP saja
 (tanpa Temporal, tunnel, worker, buildx, atau token GitHub/Docker Hub di mesin ini).

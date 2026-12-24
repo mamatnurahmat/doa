@@ -151,7 +151,8 @@ Nama perintahnya mengikuti CLI asli.
 
 ```bash
 doa config set DOA_ARGOCD_URL=https://<host>/argocd
-doa config set DOA_ARGOCD_TOKEN                  # diketik tersembunyi; pakai token akun read-only
+doa config set DOA_ARGOCD_ACCOUNT=<akun-readonly>  # opsional, lihat "Login dan token kedaluwarsa"
+doa argocd login                                 # SSO lewat browser; token disimpan otomatis
 
 doa argocd app list --context dev             # juga --project P, --oos (yang belum Synced)
 doa argocd app get APP --refresh                 # detail, kondisi error, resource bermasalah
@@ -167,7 +168,20 @@ doa argocd app wait APP --timeout 300            # exit 1 bila belum Synced dan 
 - **Nilai rahasia disamarkan** di `diff`: data `Secret` dan env bernama mirip kredensial. `logs` tampil apa adanya.
 - `diff` memakai hasil server, sejalan dengan status Synced. CLI asli menghitung ulang di klien, sehingga bisa
   menampilkan anotasi `tracking-id` yang diabaikan server.
-- Semua perintah mendukung `--json`. Umur token terlihat di `doa doctor`; peringatan muncul 7 hari sebelum habis.
+- Semua perintah `app` mendukung `--json`. Umur token terlihat di `doa doctor`; peringatan muncul 7 hari sebelum habis.
+
+### Login dan token kedaluwarsa
+
+Saat token kedaluwarsa atau dicabut, perintah di terminal menawarkan login ulang lalu mengulang dirinya sendiri.
+Di skrip atau CI tidak ada pertanyaan: perintah gagal dengan petunjuk menjalankan `doa argocd login`.
+
+1. Browser membuka halaman SSO ArgoCD (OIDC + PKCE, callback `localhost:8085`). Password tidak melewati `doa`.
+2. Bila `DOA_ARGOCD_ACCOUNT` diisi dan Anda berhak (`accounts, update`), sesi itu dipakai sekali untuk menerbitkan
+   token akun tersebut (90 hari, ubah dengan `--days`), lalu dibuang.
+3. Bila tidak, sesi login Anda sendiri yang disimpan: umurnya lebih pendek dan hak aksesnya sama dengan Anda.
+
+`doa argocd login --username <akun-lokal>` memakai password lokal bila SSO mati; `--no-browser` hanya mencetak URL.
+Token lama yang belum kedaluwarsa tidak dicabut otomatis.
 
 ## Pengembangan
 
