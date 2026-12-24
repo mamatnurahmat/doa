@@ -144,6 +144,31 @@ doa tidak pernah me-merge PR. Rincian dan hasil uji: [docs/PRD-gitops.md](docs/P
 
 Rincian: [docs/PRD-pipeline.md](docs/PRD-pipeline.md).
 
+## ArgoCD
+
+`doa argocd app …` membaca ArgoCD langsung lewat REST API dan token, tanpa binary `argocd` atau sesi login.
+Nama perintahnya mengikuti CLI asli.
+
+```bash
+doa config set DOA_ARGOCD_URL=https://<host>/argocd
+doa config set DOA_ARGOCD_TOKEN                  # diketik tersembunyi; pakai token akun read-only
+
+doa argocd app list --context dev             # juga --project P, --oos (yang belum Synced)
+doa argocd app get APP --refresh                 # detail, kondisi error, resource bermasalah
+doa argocd app diff APP                          # beda live → git; exit 1 bila ada beda
+doa argocd app history APP
+doa argocd app logs APP --name DEPLOYMENT --tail 50
+doa argocd app wait APP --timeout 300            # exit 1 bila belum Synced dan Healthy
+```
+
+- **Hanya baca.** Tidak ada `sync`, `delete`, atau perintah lain yang mengubah cluster; `--refresh` hanya meminta
+  ArgoCD membandingkan ulang dengan git (pada app auto-sync, hal ini bisa mempercepat sync yang memang tertunda).
+- **Token tetap di mesin ini:** tidak dikirim ke Temporal atau `doa api`. URL wajib HTTPS dan redirect ditolak.
+- **Nilai rahasia disamarkan** di `diff`: data `Secret` dan env bernama mirip kredensial. `logs` tampil apa adanya.
+- `diff` memakai hasil server, sejalan dengan status Synced. CLI asli menghitung ulang di klien, sehingga bisa
+  menampilkan anotasi `tracking-id` yang diabaikan server.
+- Semua perintah mendukung `--json`. Umur token terlihat di `doa doctor`; peringatan muncul 7 hari sebelum habis.
+
 ## Pengembangan
 
 ```bash
