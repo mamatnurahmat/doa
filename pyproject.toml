@@ -1,6 +1,6 @@
 [project]
 name = "doa"
-version = "0.6.2"
+version = "0.9.1"
 description = "doa (devops anything) — build & release image lewat Temporal workflow, pengganti bq build"
 readme = "README.md"
 requires-python = ">=3.11"

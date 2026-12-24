@@ -18,13 +18,17 @@ Endpoint (JSON):
                                 hanya bila GITOPS_WRITE=true, selain itu rencana (dry-run)
   GET  /v1/pipelines?limit=N&repo=R   pipeline terakhir (maks 50)
   GET  /v1/pipelines/<workflow_id>    status per stage, child aktif + tail log, hasil/error
+  POST /v1/pipelines/relay      {repo, ref, sha?, author?, delivery_id?, force?} → 202 started/running, 200 duplicate/
+                                skipped (payload sama dengan relay incoming-webhook → webhook-trigger /trigger;
+                                main/master dilewati, commit yang sudah sukses tidak diulang kecuali force)
   POST /v1/pipelines/<workflow_id>/retry   ulangi commit yang sama (409 bila masih berjalan / ref bergeser)
   POST /v1/pipelines/<workflow_id>/cancel  batalkan pipeline yang berjalan
   POST /v1/hooks/github         webhook push GitHub (HMAC X-Hub-Signature-256, tanpa Bearer); nonaktif (404)
                                 selama PIPELINE_HOOK_SECRET kosong; hanya repo PIPELINE_HOOK_REPOS & ref PIPELINE_HOOK_REFS
 
 Auth: header `Authorization: Bearer <token>`; token diterima dari API_TOKENS (`nama:token,…`),
-nama dicatat sebagai `requested_by`. Hanya stdlib: ThreadingHTTPServer + satu event loop
+nama dicatat sebagai `requested_by`. Token bernama `relay` (pengirim relay pipeline lama: incoming-webhook /
+webhook-trigger lewat saklar KrakenD) hanya diterima di POST /v1/pipelines/relay (lainnya 403). Hanya stdlib: ThreadingHTTPServer + satu event loop
 asyncio di thread terpisah yang memegang client Temporal.
 """
 from __future__ import annotations
@@ -53,6 +57,11 @@ WRITE_OFF = "penulisan GitOps dinonaktifkan di server ini (GITOPS_WRITE bukan tr
 
 MAX_BODY = 16 * 1024
 HOOK_PATH = "/v1/hooks/github"
+RELAY_PATH = "/v1/pipelines/relay"
+RELAY_SKIP_REFS = ("main", "master")    # sama dengan pipeline lama: rilis produksi lewat tag v*
+# Asal pemicu yang boleh dikirim relay (webhook-trigger: user devops-app / CI / push GitHub).
+RELAY_ORIGINS = ("manual", "action", "webhook")
+RELAY_TOKEN_NAME = "relay"              # token API bernama ini HANYA boleh memanggil POST /v1/pipelines/relay
 HOOK_MAX_BODY = 1024 * 1024          # payload push GitHub bisa besar (daftar commit)
 MIN_TOKEN_LEN = 16
 NAME_RE = re.compile(r"^[A-Za-z0-9._@-]{1,64}$")
@@ -105,6 +114,7 @@ class Ops:
     list_pipelines: Callable[[int, str], Any] | None = None
     retry_pipeline: Callable[[str, str], Any] | None = None         # (workflow_id, requested_by)
     cancel_pipeline: Callable[[str], Any] | None = None
+    relay_pipeline: Callable[[PipelineRequest, bool], Any] | None = None  # (req, once) → coroutine
 
 
 @dataclass
@@ -141,6 +151,8 @@ class App:
         who = identify(auth, self.tokens)
         if not who:
             return 401, {"error": "token tidak valid atau tidak ada (Authorization: Bearer <token>)"}
+        if who == RELAY_TOKEN_NAME and not (path == RELAY_PATH and method == "POST"):
+            return 403, {"error": f"token {RELAY_TOKEN_NAME!r} hanya untuk POST {RELAY_PATH}"}
         try:
             if path == "/v1/builds" and method == "POST":
                 req = self._request(body, who)
@@ -186,6 +198,8 @@ class App:
                 return 202, self.run(self.ops.start_pipeline(self._pipeline_request(body, who)))
             if path == "/v1/pipelines" and method == "GET" and self.ops.list_pipelines:
                 return 200, self.run(self.ops.list_pipelines(_int(query, "limit", 10, 1, 50), _str(query, "repo")))
+            if path == RELAY_PATH and method == "POST" and self.ops.relay_pipeline:
+                return self._relay(body, who)
             m = re.fullmatch(r"/v1/pipelines/([^/]+)(?:/(retry|cancel))?", path)
             if m and self.ops.start_pipeline:
                 wf_id, action = m.group(1), m.group(2)
@@ -283,6 +297,27 @@ class App:
             return 500, {"error": f"{type(e).__name__}: {str(e)[:200]}"}
         return 202, {**out, "delivery": headers.get("X-GitHub-Delivery", "")[:64]}
 
+    def _relay(self, body: bytes, who: str) -> tuple[int, Any]:
+        """Relay dari incoming-webhook (lewat saklar KrakenD) — payload format webhook-trigger `/trigger`."""
+        d = self._body(body)
+        repo, ref = str(d.get("repo") or "").strip(), str(d.get("ref") or "").strip()
+        if not repo or not ref:
+            raise RequestError("repo & ref wajib")
+        base = {"engine": "doa", "repo": repo, "ref": ref, "delivery_id": str(d.get("delivery_id") or "")[:64]}
+        if ref in RELAY_SKIP_REFS:
+            return 200, {**base, "status": "skipped", "reason": f"{ref} tidak di-build (rilis produksi via tag v*)"}
+        origin = str(d.get("origin") or "").strip().lower()
+        req = PipelineRequest(repo=repo, ref=ref, expect_sha=str(d.get("sha") or "").lower(), source="relay",
+                              mode=self.allowed_modes[0], platform=self.default_platform,
+                              requested_by=self._who({"requested_by": d.get("requested_by") or d.get("author")}, who),
+                              author=str(d.get("author") or "")[:200], commit_msg=str(d.get("commit_msg") or "")[:500],
+                              delivery_id=base["delivery_id"], origin=origin if origin in RELAY_ORIGINS else "")
+        validate_pipeline(req, allowed_modes=self.allowed_modes, org=self.org)
+        out = self.run(self.ops.relay_pipeline(req, d.get("force") is not True))
+        if out.get("duplicate"):
+            return 200, {**base, **out, "status": "duplicate"}
+        return 202, {**base, **out, "status": "started" if out.get("started") else "running"}
+
     def _request(self, body: bytes, who: str) -> BuildRequest:
         d = self._body(body)
         args = d.get("build_args") or []
@@ -375,7 +410,8 @@ def serve(listen: str) -> None:
               start_pipeline=lambda r: service.start_pipeline(client, r),
               list_pipelines=lambda n, repo: service.list_pipelines(client, n, repo),
               retry_pipeline=lambda w, by: service.retry_pipeline(client, w, by),
-              cancel_pipeline=lambda w: service.cancel_pipeline(client, w))
+              cancel_pipeline=lambda w: service.cancel_pipeline(client, w),
+              relay_pipeline=lambda r, once: service.start_pipeline(client, r, once=once))
     hook = Hook(secret=s.hook_secret, repos=s.hook_repos, refs=s.hook_refs)
     app = App(ops, run, tokens, s.api_allowed_modes, s.github_org, s.platform, gitops_write=s.gitops_write,
               hook=hook)

@@ -15,6 +15,8 @@ Konfigurasi: ~/.doa/.env (inline, satu file) · override sekali jalan: doa -c KE
   doa pipeline run <repo> <ref> [--follow] pipeline end-to-end native Temporal:
                                            checkout → build → push → scan → gitops
   doa pipeline list|status|retry|cancel    daftar / status per stage / ulangi / batalkan (id pipe-…)
+  doa argocd app list|get|diff|history|logs|wait   ArgoCD lewat API + token (hanya baca)
+  doa argocd login                         login ulang lewat SSO browser, token diperbarui otomatis
 
 Mode klien: isi DOA_API_URL + DOA_API_TOKEN → build/follow/status/list/quota lewat HTTP saja
 (tanpa Temporal, tunnel, worker, buildx, atau token GitHub/Docker Hub di mesin ini).
@@ -35,7 +37,7 @@ import time
 from datetime import datetime, timedelta
 from pathlib import Path
 
-from . import __version__, config
+from . import __version__, argocd, config
 from .client import ApiError
 from .config import ConfigError, settings
 from .models import BuildRequest
@@ -159,6 +161,7 @@ async def cmd_doctor(_a: argparse.Namespace) -> None:
             line(True, "token API (DOA_API_TOKEN)", "diterima")
         except ApiError as e:
             line(False, "token API (DOA_API_TOKEN)", str(e)[:140])
+        print(await asyncio.to_thread(argocd.doctor_line))
         print("ℹ mode klien: worker, tunnel, buildx, Docker, dan token GitHub/Docker Hub tidak diperlukan di mesin ini")
         sys.exit(0 if ok else 1)
 
@@ -188,6 +191,7 @@ async def cmd_doctor(_a: argparse.Namespace) -> None:
         found = shutil.which(binary) or (Path(binary).is_file() and binary)
         print(f"{'✔' if found else '○'} {label} untuk worker scan (opsional) — "
               f"{found if found else 'tidak ada; hanya perlu untuk doa worker --role scan'}")
+    print(await asyncio.to_thread(argocd.doctor_line))
     try:
         line(True, "GitHub token", f"login {await asyncio.to_thread(remote.gh_login)}")
     except Exception as e:  # noqa: BLE001
@@ -613,6 +617,7 @@ async def cmd_worker(a: argparse.Namespace) -> None:
     from . import scan
     from .activities import ALL
     from .gitops import gitops_plan, gitops_update
+    from .mirror import mirror_pipeline
     from .workflows import BuildWorkflow, DevSecOpsWorkflow, GitopsWorkflow, PipelineWorkflow
 
     s = settings()
@@ -624,7 +629,7 @@ async def cmd_worker(a: argparse.Namespace) -> None:
         queue, wfs, acts = s.scan_queue, [DevSecOpsWorkflow], scan.ALL
     else:
         queue, wfs, acts = (s.task_queue, [BuildWorkflow, GitopsWorkflow, PipelineWorkflow],
-                            [*ALL, gitops_update, gitops_plan])
+                            [*ALL, gitops_update, gitops_plan, mirror_pipeline])
     w = Worker(client, task_queue=queue, workflows=wfs, activities=acts,
                max_concurrent_activities=a.concurrency, graceful_shutdown_timeout=timedelta(seconds=a.grace),
                max_heartbeat_throttle_interval=HEARTBEAT_THROTTLE)
@@ -780,6 +785,8 @@ def build_parser() -> argparse.ArgumentParser:
     qt = sub.add_parser("quota", help="perkiraan pemakaian & kuota Docker Build Cloud")
     qt.add_argument("--days", type=int, default=7, help="jendela waktu (default 7 = retensi Temporal)")
 
+    argocd.add_parser(sub)
+
     ap_ = sub.add_parser("api", help="server HTTP untuk CLI mode klien")
     ap_.add_argument("--listen", help="HOST:PORT (default API_LISTEN)")
     return ap
@@ -794,6 +801,8 @@ def main(argv: list[str] | None = None) -> None:
         if a.cmd == "config":
             cmd_config(a)
             return
+        if a.cmd == "argocd":
+            sys.exit(argocd.run(a))
         if a.cmd == "tunnel":
             cmd_tunnel(a)
             return

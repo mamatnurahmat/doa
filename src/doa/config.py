@@ -42,6 +42,7 @@ SECTIONS = {
     "devsecops": "DevSecOps scan (Trivy + Semgrep)",
     "gitops": "GitOps (mapping manifest & update tag image)",
     "pipeline": "Pipeline end-to-end (webhook GitHub, opsional)",
+    "argocd": "ArgoCD (`doa argocd`, opsional)",
 }
 
 KEYS: list[Key] = [
@@ -110,6 +111,20 @@ KEYS: list[Key] = [
         "(kosong = tidak ada)"),
     Key("PIPELINE_HOOK_REFS", "develop,staging,sandbox,v*", "pipeline", "server: ref yang memicu pipeline dari "
         "webhook, pola glob dipisah koma"),
+    Key("STATUS_PB_URL", "", "pipeline", "URL dasar PocketBase untuk mencatat status pipeline (record trigger + "
+        "stage, best-effort); kosong = tidak dicatat"),
+    Key("STATUS_PB_TRIGGERS", "pipeline_trigger", "pipeline", "collection satu record per pipeline "
+        "(dedup_key `doa:<workflow id>`)"),
+    Key("STATUS_PB_STAGES", "pipeline_stage", "pipeline", "collection satu record per (pipelinerun_name, stage)"),
+    Key("STATUS_PB_IDENTITY", "", "pipeline", "akun PocketBase bila rule collection butuh login (kosong = tanpa login)"),
+    Key("STATUS_PB_PASSWORD", "", "pipeline", "password akun STATUS_PB_IDENTITY", secret=True),
+    Key("STATUS_PB_AUTH_COLLECTION", "_superusers", "pipeline", "collection auth akun STATUS_PB_IDENTITY"),
+    Key("DOA_ARGOCD_URL", "", "argocd", "URL ArgoCD termasuk sub-path, mis. https://<host>/argocd"),
+    Key("DOA_ARGOCD_IN_CLUSTER", "in-cluster", "argocd", "nama context cluster tempat ArgoCD berjalan (in-cluster)"),
+    Key("DOA_ARGOCD_ACCOUNT", "", "argocd", "akun ArgoCD read-only yang tokennya diterbitkan `doa argocd login` "
+        "(kosong = simpan sesi login sendiri)"),
+    Key("DOA_ARGOCD_TOKEN", "", "argocd", "token API ArgoCD, diisi `doa argocd login` (hanya dipakai di mesin ini, tidak "
+        "dikirim ke Temporal / doa api)", secret=True),
 ]
 CLIENT_REQUIRED = ("DOA_API_URL", "DOA_API_TOKEN")
 KEY_NAMES = [k.name for k in KEYS]
@@ -237,6 +252,12 @@ class Settings:
     hook_secret: str = ""
     hook_repos: tuple[str, ...] = ()
     hook_refs: tuple[str, ...] = ("develop", "staging", "sandbox", "v*")
+    status_pb_url: str = ""
+    status_pb_triggers: str = "pipeline_trigger"
+    status_pb_stages: str = "pipeline_stage"
+    status_pb_identity: str = ""
+    status_pb_password: str = ""
+    status_pb_auth_collection: str = "_superusers"
 
 
 # Lokasi plugin buildx bawaan Docker Desktop / Docker Engine per OS (dicari setelah PATH).
@@ -316,6 +337,12 @@ def settings() -> Settings:
         hook_secret="" if "dummy" in v["PIPELINE_HOOK_SECRET"] else v["PIPELINE_HOOK_SECRET"].strip(),
         hook_repos=_csv(v["PIPELINE_HOOK_REPOS"]),
         hook_refs=_csv(v["PIPELINE_HOOK_REFS"]) or ("develop", "staging", "sandbox", "v*"),
+        status_pb_url=v["STATUS_PB_URL"].strip().rstrip("/"),
+        status_pb_triggers=v["STATUS_PB_TRIGGERS"].strip() or "pipeline_trigger",
+        status_pb_stages=v["STATUS_PB_STAGES"].strip() or "pipeline_stage",
+        status_pb_identity=v["STATUS_PB_IDENTITY"].strip(),
+        status_pb_password=v["STATUS_PB_PASSWORD"],
+        status_pb_auth_collection=v["STATUS_PB_AUTH_COLLECTION"].strip() or "_superusers",
     )
 
 

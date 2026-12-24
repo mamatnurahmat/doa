@@ -107,6 +107,7 @@ class FakePipelineOps:
         self.started: list[PipelineRequest] = []
         self.retried: list[tuple[str, str]] = []
         self.cancelled: list[str] = []
+        self.relayed: list[tuple[PipelineRequest, bool]] = []
         self.polls = 0
 
     async def start(self, req):  # build — tidak dipakai di sini
@@ -151,6 +152,15 @@ class FakePipelineOps:
         self.retried.append((wf_id, by))
         return await self.start_pipeline(PipelineRequest(repo="svc", ref="v1.0.0", source="retry", requested_by=by))
 
+    async def relay_pipeline(self, req: PipelineRequest, once: bool) -> dict:
+        self.relayed.append((req, once))
+        out = await self.start_pipeline(req)
+        if req.ref == "develop" and once:              # commit develop ini sudah sukses sebelumnya
+            return {**out, "started": False, "duplicate": True, "run_id": ""}
+        if req.ref == "staging":                        # run untuk commit ini masih berjalan
+            return {**out, "started": False}
+        return out
+
     async def cancel_pipeline(self, wf_id: str) -> dict:
         self.cancelled.append(wf_id)
         return {"workflow_id": wf_id, "run_id": "r", "cancel_requested": True}
@@ -161,11 +171,66 @@ class FakePipelineOps:
 
 def make_app(ops: FakePipelineOps, hook: Hook | None = None) -> App:
     o = Ops(ops.start, ops.status, ops._none, ops._none, start_pipeline=ops.start_pipeline,
-            list_pipelines=ops.list_pipelines, retry_pipeline=ops.retry_pipeline, cancel_pipeline=ops.cancel_pipeline)
-    return App(o, asyncio.run, parse_tokens(f"alice:{TOKEN}"), ("cloud",), "acme-org", "linux/amd64", hook=hook)
+            list_pipelines=ops.list_pipelines, retry_pipeline=ops.retry_pipeline, cancel_pipeline=ops.cancel_pipeline,
+            relay_pipeline=ops.relay_pipeline)
+    return App(o, asyncio.run, parse_tokens(f"alice:{TOKEN},relay:{RELAY_TOKEN}"), ("cloud",), "acme-org",
+               "linux/amd64", hook=hook)
 
 
 AUTH = f"Bearer {TOKEN}"
+RELAY_TOKEN = "relay-token-0123456789"
+
+
+def test_api_relay_from_incoming_webhook():
+    """Payload persis seperti incoming-webhook → webhook-trigger /trigger, dikirim lewat saklar KrakenD."""
+    ops = FakePipelineOps()
+    app = make_app(ops)
+    hook = {"repo": "svc", "ref": "v1.0.1", "sha": "BD8439D", "source": "webhook", "delivery_id": "d-1",
+            "author": "dev-1", "commit_msg": "chore: bump"}
+    assert app.handle("POST", "/v1/pipelines/relay", {}, json.dumps(hook).encode(), "")[0] == 401
+    code, body = app.handle("POST", "/v1/pipelines/relay", {}, json.dumps(hook).encode(), f"Bearer {RELAY_TOKEN}")
+    assert code == 202 and body["status"] == "started" and body["engine"] == "doa" and body["delivery_id"] == "d-1"
+    req, once = ops.relayed[0]
+    assert (req.source, req.expect_sha, req.requested_by, req.scan, req.deploy) == \
+        ("relay", "bd8439d", "relay/dev-1", True, True)
+    assert once is True and req.fail_on == "" and not req.gitops_write
+    assert (req.author, req.commit_msg, req.delivery_id) == ("dev-1", "chore: bump", "d-1")   # untuk catatan status
+
+    code, body = app.handle("POST", "/v1/pipelines/relay", {}, b'{"repo":"svc","ref":"develop"}', AUTH)
+    assert code == 200 and body["status"] == "duplicate"         # commit sudah sukses → tidak diulang
+    code, body = app.handle("POST", "/v1/pipelines/relay", {}, b'{"repo":"svc","ref":"develop","force":true}',
+                            AUTH)
+    assert code == 202 and body["status"] == "started" and ops.relayed[-1][1] is False   # force → paksa ulang
+    code, body = app.handle("POST", "/v1/pipelines/relay", {}, b'{"repo":"svc","ref":"staging"}', AUTH)
+    assert code == 202 and body["status"] == "running"
+
+    n = len(ops.relayed)
+    for ref in ("main", "master"):                                 # sama dengan pipeline lama: tidak di-build
+        code, body = app.handle("POST", "/v1/pipelines/relay", {}, json.dumps({"repo": "svc", "ref": ref}).encode(),
+                                AUTH)
+        assert code == 200 and body["status"] == "skipped"
+    assert len(ops.relayed) == n
+    assert app.handle("POST", "/v1/pipelines/relay", {}, b'{"repo":"svc"}', AUTH)[0] == 400
+    assert app.handle("POST", "/v1/pipelines/relay", {}, b'{"repo":"../x","ref":"develop"}', AUTH)[0] == 400
+    code, body = app.handle("POST", "/v1/pipelines/relay", {}, b'{"repo":"svc","ref":"v1","author":"a b;"}', AUTH)
+    assert code == 202 and ops.relayed[-1][0].requested_by == "alice"   # author tidak valid → diabaikan
+    assert ops.relayed[-1][0].origin == ""                             # tanpa origin = push GitHub (webhook)
+    # Pemicu manual devops-app lewat saklar webhook-trigger: origin + identitas user dicatat.
+    manual = {"repo": "svc", "ref": "develop", "sha": "abc1234", "author": "dev-1", "origin": "Manual",
+              "requested_by": "user@example.test", "source": "relay"}
+    code, body = app.handle("POST", "/v1/pipelines/relay", {}, json.dumps(manual).encode(), f"Bearer {RELAY_TOKEN}")
+    req = ops.relayed[-1][0]
+    assert code in (200, 202) and (req.origin, req.requested_by, req.author, req.source) == \
+        ("manual", "relay/user@example.test", "dev-1", "relay")
+    for bad in ("evil", "relay", "x" * 80):
+        app.handle("POST", "/v1/pipelines/relay", {}, json.dumps({**manual, "origin": bad}).encode(), AUTH)
+        assert ops.relayed[-1][0].origin == "", bad                    # nilai lain diabaikan
+    assert app.handle("GET", "/v1/pipelines/relay", {}, b"", AUTH)[0] == 400   # bukan id workflow
+    relay = f"Bearer {RELAY_TOKEN}"                                # token relay tidak bisa memanggil API lain
+    assert app.handle("POST", "/v1/pipelines", {}, b'{"repo":"svc","ref":"v1"}', relay)[0] == 403
+    assert app.handle("GET", "/v1/pipelines", {}, b"", relay)[0] == 403
+    assert app.handle("POST", "/v1/pipelines/pipe-svc-v1.0.0/cancel", {}, b"", relay)[0] == 403
+    assert app.handle("GET", "/healthz", {}, b"", relay)[0] == 200
 
 
 def test_api_pipeline_routes():
@@ -307,6 +372,23 @@ async def fake_plan(req: GitopsRequest) -> GitopsResult:
                         if st == "pr-exists" else None)
 
 
+from doa.models import MirrorResult, MirrorUpdate
+
+MIRRORS: list = []
+
+
+@activity.defn(name="mirror_pipeline")
+async def fake_mirror(u: MirrorUpdate) -> MirrorResult:
+    MIRRORS.append(u)
+    if SCENARIO.get("mirror") == "raise":             # PocketBase mati / activity gagal → pipeline tetap jalan
+        raise ApplicationError("pb mati", non_retryable=True)
+    if SCENARIO.get("mirror") == "flaky" and len(MIRRORS) == 1:
+        return MirrorResult(ok=False, error="timeout")
+    ids = dict(u.stage_ids)
+    ids.update({st["stage"]: f"s-{st['stage']}" for st in u.stages})
+    return MirrorResult(ok=True, trigger_id="t-1", stage_ids=ids)
+
+
 @workflow.defn(name="BuildWorkflow")
 class FakeBuild:
     @workflow.run
@@ -374,20 +456,25 @@ def env():
     loop.close()
 
 
+LAST: dict[str, str] = {}
+
+
 def run_pipeline(env, req: PipelineRequest, cancel_after: float = 0, **scenario):
     loop, e = env
     SCENARIO.clear()
     SCENARIO.update(scenario)
     CALLS.clear()
+    MIRRORS.clear()
     q = f"pipe-{uuid.uuid4().hex[:8]}"
     req.scan_queue = f"{q}-scan"
 
     async def go():
         kw = {"workflow_runner": UnsandboxedWorkflowRunner()}
         async with Worker(e.client, task_queue=q, workflows=[PipelineWorkflow, FakeBuild, FakeGitops],
-                          activities=[fake_resolve, fake_plan], **kw), \
+                          activities=[fake_resolve, fake_plan, fake_mirror], **kw), \
                 Worker(e.client, task_queue=req.scan_queue, workflows=[FakeScan], **kw):
-            h = await e.client.start_workflow(PipelineWorkflow.run, req, id=f"pipe-test-{q}", task_queue=q)
+            LAST["id"] = f"pipe-test-{q}"
+            h = await e.client.start_workflow(PipelineWorkflow.run, req, id=LAST["id"], task_queue=q)
             if cancel_after:
                 for _ in range(200):                 # tunggu sampai pipeline menunggu scan, lalu batalkan
                     if (await h.query("progress")).get("active_child", "").startswith("scan-"):
@@ -559,3 +646,73 @@ def test_workflow_scan_without_results_is_not_reported_as_zero(env):
     st = _stages(prog)
     assert st["scan"]["status"] == "succeeded" and "⚠ gagal: trivy-image" in st["scan"]["note"]
     assert st["scan"]["meta"]["failed_scanners"] == ["trivy-image"]
+
+
+def test_relay_dedup_only_skips_succeeded_runs(env):
+    """`once` (relay) hanya melewati commit yang pipeline-nya sudah sukses; gagal/tidak ada → jalan lagi."""
+    from doa.service import _succeeded
+
+    loop, e = env
+    assert loop.run_until_complete(_succeeded(e.client, "pipe-belum-ada-1")) is False
+    _, err, _ = run_pipeline(env, PipelineRequest(repo="svc", ref="v3.0.0"))
+    assert err is None and loop.run_until_complete(_succeeded(e.client, LAST["id"])) is True
+    _, err, _ = run_pipeline(env, PipelineRequest(repo="svc", ref="v3.0.1"), build="fail")
+    assert err is not None and loop.run_until_complete(_succeeded(e.client, LAST["id"])) is False
+
+
+# ── catatan status ke PocketBase (STATUS_PB_URL → req.mirror) ──
+def _final(updates) -> dict:
+    out: dict = {}
+    for u in updates:
+        out.update({st["stage"]: st["status"] for st in u.stages})
+    return out
+
+
+def test_workflow_mirror_off_by_default(env):
+    _res, err, _prog = run_pipeline(env, PipelineRequest(repo="svc", ref="v1.0.8"))
+    assert err is None and MIRRORS == []
+
+
+def test_workflow_mirror_records_stage_changes(env):
+    req = PipelineRequest(repo="acme-org/svc", ref="develop", mirror=True, source="relay", author="dev-1",
+                          commit_msg="chore: uji", delivery_id="d-1", requested_by="relay/dev-1")
+    res, err, prog = run_pipeline(env, req, build="built")
+    assert err is None and res.status == "succeeded"
+    first, last = MIRRORS[0], MIRRORS[-1]
+    assert first.status == "running" and first.repo == "svc" and first.sha.startswith("abc1234")
+    assert {st["stage"] for st in first.stages} == {"checkout", "build", "push", "scan", "gitops"}
+    assert {st["stage"]: st["status"] for st in first.stages}["build"] == "running"
+    assert (first.author, first.commit_msg, first.delivery_id, first.source) == ("dev-1", "chore: uji", "d-1", "relay")
+    assert last.status == "succeeded" and last.trigger_id == "t-1"
+    assert _final(MIRRORS) == {s["stage"]: s["status"] for s in prog["stages"]}
+    assert all(u.trigger_id == "t-1" for u in MIRRORS[1:])            # id record dipakai ulang
+    assert all(u.stages or u.status != MIRRORS[i].status for i, u in enumerate(MIRRORS[1:]))  # tanpa catatan kosong
+    assert len(MIRRORS) <= 6
+
+
+def test_workflow_mirror_uses_trigger_origin(env):
+    """Pemicu manual devops-app yang diteruskan saklar (relay + origin=manual) tercatat sebagai manual."""
+    req = PipelineRequest(repo="svc", ref="develop", mirror=True, source="relay", origin="manual",
+                          requested_by="relay/user@example.test")
+    _res, err, _prog = run_pipeline(env, req, build="built")
+    assert err is None and {u.source for u in MIRRORS} == {"manual"}
+    assert MIRRORS[0].requested_by == "relay/user@example.test"
+
+
+def test_workflow_mirror_failure_is_non_fatal_and_retried(env):
+    res, err, _ = run_pipeline(env, PipelineRequest(repo="svc", ref="v1.0.8", mirror=True), mirror="raise")
+    assert err is None and res.status == "succeeded" and len(MIRRORS) >= 2
+    res, err, prog = run_pipeline(env, PipelineRequest(repo="svc", ref="v1.0.8", mirror=True), mirror="flaky")
+    assert err is None
+    assert {st["stage"] for st in MIRRORS[1].stages} >= {"checkout"}   # catatan gagal → dikirim ulang
+    assert _final(MIRRORS) == {s["stage"]: s["status"] for s in prog["stages"]}
+
+
+def test_workflow_mirror_final_status_on_failure_and_cancel(env):
+    _, err, _ = run_pipeline(env, PipelineRequest(repo="svc", ref="v1.0.9", mirror=True), build="fail")
+    assert err is not None and MIRRORS[-1].status == "failed" and "Dockerfile rusak" in MIRRORS[-1].error
+    assert _final(MIRRORS)["build"] == "failed" and _final(MIRRORS)["gitops"] == "skipped"
+    _, _, prog = run_pipeline(env, PipelineRequest(repo="svc", ref="v4.0.1", mirror=True), cancel_after=1,
+                              scan="hang")
+    assert prog["status"] == "cancelled" and MIRRORS[-1].status == "cancelled"
+    assert _final(MIRRORS)["scan"] == "cancelled"

@@ -179,7 +179,7 @@ class GitopsResult:
 # ───────────────────────── Pipeline end-to-end ─────────────────────────
 # Stage sama dengan pipeline CI/CD yang ada (nama & urutan): checkout → build → push → scan → gitops.
 PIPELINE_STAGES = (("checkout", "ci"), ("build", "ci"), ("push", "ci"), ("scan", "ci"), ("gitops", "cd"))
-PIPELINE_SOURCES = ("manual", "api", "hook", "retry")
+PIPELINE_SOURCES = ("manual", "api", "hook", "retry", "relay")
 
 
 @dataclass
@@ -195,12 +195,48 @@ class PipelineRequest:
     platform: str = "linux/amd64"
     build_args: list[str] = field(default_factory=list)
     expect_sha: str = ""            # sha dari pemicu (webhook/CI); beda dengan hasil resolve → peringatan
-    source: str = "manual"          # manual | api | hook | retry
+    source: str = "manual"          # manual | api | hook | retry | relay
     requested_by: str = ""
+    # info commit dari pemicu (relay/webhook), hanya untuk catatan status
+    author: str = ""
+    commit_msg: str = ""
+    delivery_id: str = ""
+    # asal pemicu sebelum saklar engine (relay): manual (user devops-app) | action (CI) | webhook (push);
+    # hanya untuk label `source` di catatan status, tidak mengubah jalannya pipeline
+    origin: str = ""
     # diisi service di sisi server, bukan oleh klien
     gitops_write: bool = False      # False → stage gitops hanya menyusun rencana (dry-run), tanpa menulis
     scan_queue: str = ""
     skip: list[str] = field(default_factory=list)   # stage yang dilewati (retry: scan yang sudah sukses)
+    mirror: bool = False            # STATUS_PB_URL diisi → status pipeline dicatat ke PocketBase (best-effort)
+
+
+@dataclass
+class MirrorUpdate:
+    """Potongan status PipelineWorkflow untuk dicatat ke PocketBase (activity `mirror_pipeline`)."""
+    workflow_id: str
+    repo: str                       # nama repo pendek
+    ref: str
+    sha: str
+    status: str                     # running | succeeded | failed | cancelled
+    source: str = "manual"
+    requested_by: str = ""
+    author: str = ""
+    commit_msg: str = ""
+    delivery_id: str = ""
+    error: str = ""
+    started: str = ""               # ISO waktu mulai workflow
+    stages: list[dict] = field(default_factory=list)       # hanya stage yang berubah sejak catatan terakhir
+    trigger_id: str = ""            # id record dari catatan sebelumnya (hemat pencarian)
+    stage_ids: dict[str, str] = field(default_factory=dict)
+
+
+@dataclass
+class MirrorResult:
+    ok: bool
+    trigger_id: str = ""
+    stage_ids: dict[str, str] = field(default_factory=dict)
+    error: str = ""
 
 
 @dataclass

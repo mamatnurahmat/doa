@@ -1,6 +1,6 @@
 # PRD — doa pipeline (CI/CD end-to-end native Temporal)
 
-Status: **v0.6.2**, fase 1 (opt-in, manual/API). Dokumen ini menjelaskan `PipelineWorkflow`. Workflow ini menjalankan
+Status: **v0.8.1**, dipakai tim: manual/API, stage gitops membuat PR (`GITOPS_WRITE` aktif di cluster sejak 2026-12-23), relay dari pipeline lama lewat saklar engine per repo (§4a), dan catatan status ke PocketBase (§4b). Dokumen ini menjelaskan `PipelineWorkflow`. Workflow ini menjalankan
 seluruh alur CI/CD sebagai satu workflow Temporal: checkout → build → push → scan → gitops.
 
 ## 1. Latar belakang & tujuan
@@ -113,12 +113,72 @@ outcome, stages` (ringkas: `checkout:ok build:skip …`), `gitops`, `pr`, `reque
   bisa dijangkau GitHub (aturan WAF/gateway). Webhook lama tidak perlu diubah: pindahkan per repo, lalu matikan
   pemicu lama untuk repo itu.
 
+## 4a. Relay dari pipeline lama (saklar engine per repo, v0.7.0)
+
+Cara pindah bertahap tanpa memasang webhook baru: receiver webhook lama tetap menerima push GitHub (HMAC,
+pencatatan commit), lalu me-relay payload yang sama ke engine yang dipilih **per repo**. Pemilihan engine
+berada di luar doa: tabel saklar `{repo → legacy|doa}` (default `*`) dan gateway yang memetakan
+`/<switch>/<engine>/trigger` → backend. Rollback 1 repo = ubah tabel; rollback semua = ubah mapping gateway
+`doa → legacy`.
+
+`POST /v1/pipelines/relay` (Bearer):
+
+| Body (format relay lama) | Arti |
+|---|---|
+| `repo`, `ref` (wajib) | nama repo tanpa org, branch/tag |
+| `sha` | sha pemicu (7–40 hex); beda dengan hasil resolve → peringatan, bukan galat |
+| `author` | penulis commit; dicatat sebagai `requested_by = <nama token>/<author>` bila valid |
+| `requested_by` | (v0.8.1, opsional) identitas pemicu, mis. user devops-app; menggantikan `author` di `requested_by` |
+| `origin` | (v0.8.1, opsional) asal pemicu sebelum saklar: `manual` (user devops-app), `action` (CI), `webhook` (push). Hanya untuk label `source` di catatan status; nilai lain diabaikan |
+| `delivery_id` | diteruskan di respons |
+| `force` | `true` = jalankan lagi walau commit sudah sukses |
+
+| Respons | Kapan |
+|---|---|
+| 200 `skipped` | `main`/`master` (rilis produksi lewat tag, sama dengan pipeline lama) |
+| 200 `duplicate` | pipeline commit ini sudah `COMPLETED` (redelivery webhook / pemicu ganda) |
+| 202 `running` | run untuk commit ini masih berjalan (id workflow per commit, policy FAIL) |
+| 202 `started` | pipeline baru (`source=relay`; scan + deploy default, mode & platform default server) |
+| 400 / 404 / 409 | validasi, repo/ref tidak ada, konflik |
+
+- **Dedup.** `start_pipeline(..., once=True)` mengecek status run terakhir id `pipe-…`: hanya `COMPLETED` yang
+  dilewati; gagal/dibatalkan/tidak ada → jalan lagi. Pemicu ganda (webhook + CI action) untuk commit yang sama
+  menjadi satu workflow.
+- **Token sempit.** Entri `API_TOKENS` bernama `relay` hanya diterima di endpoint ini; endpoint lain menjawab 403.
+  Nilainya boleh sama dengan token relay pipeline lama, sehingga gateway cukup meneruskan header Authorization.
+- **Pipeline lama tidak ikut jalan** untuk repo ber-engine doa (receiver tidak me-relay ke backend lama), jadi
+  tidak ada build/scan/PR ganda.
+
+## 4b. Catatan status ke PocketBase (opsional, v0.8.0)
+
+Supaya dashboard yang sudah membaca tabel status pipeline lama bisa menampilkan pipeline doa di daftar yang
+sama, `PipelineWorkflow` dapat mencatat statusnya ke PocketBase. Aktif bila `STATUS_PB_URL` diisi
+(`service.start_pipeline` mengisi `PipelineRequest.mirror`).
+
+- **Kapan.** Activity `mirror_pipeline` dipanggil saat build dimulai, setelah build/push, sebelum dan sesudah
+  gitops, lalu sekali di akhir (`succeeded` / `failed` / `cancelled`). Hanya stage yang berubah yang dikirim;
+  id record disimpan di state workflow sehingga update berikutnya cukup satu PATCH per record.
+- **Record pipeline** (`STATUS_PB_TRIGGERS`, default `pipeline_trigger`): `dedup_key = doa:<workflow id>`,
+  `pipelinerun_name = <workflow id>`, `source` = `origin` relay bila ada (manual/action/webhook), selain itu
+  webhook (relay/hook) atau manual, `status`
+  running → succeeded/failed (dibatalkan = failed + `error_message: dibatalkan`), author/commit_msg/delivery_id
+  dari pemicu relay.
+- **Record stage** (`STATUS_PB_STAGES`, default `pipeline_stage`): kunci `pipelinerun_name + stage`,
+  `source = doa`, `meta.engine = doa`, `meta.workflow_id` = child (build-/scan-/gitops-…), durasi detik bulat.
+- **Best-effort.** Activity tidak pernah melempar error (gagal → `ok=false`, stage dikirim ulang di catatan
+  berikutnya); timeout/PocketBase mati tidak menggagalkan pipeline. Pembatalan tetap diteruskan.
+- **Replay aman.** Dibungkus `workflow.patched("doa-pipeline-mirror-v1")`; run lama tidak memanggil activity.
+- **Login opsional.** `STATUS_PB_IDENTITY` + `STATUS_PB_PASSWORD` (collection `STATUS_PB_AUTH_COLLECTION`,
+  default `_superusers`) bila rule collection butuh login; token di-cache 10 menit.
+- Prefix `doa:` pada dedup_key tidak pernah bentrok dengan kunci dedup pipeline lama (`<repo>:<sha7>[:<ref>]`),
+  sehingga catatan doa tidak membuat pemicu lama menganggap commit sudah diproses.
+
 ## 5. Isolasi dari pipeline lama
 
 | Aspek | Pipeline lama | doa pipeline |
 |---|---|---|
-| Pemicu | webhook ke receiver lama | CLI/API doa; webhook doa sendiri (nonaktif default) |
-| Status | tabel status + watcher | Temporal (history, memo, query) |
+| Pemicu | webhook ke receiver lama | CLI/API doa; relay receiver lama via saklar per repo (§4a); webhook doa sendiri (nonaktif default) |
+| Status | tabel status + watcher | Temporal (history, memo, query); salinan best-effort ke tabel status bila `STATUS_PB_URL` diisi (§4b) |
 | Build | PipelineRun | `BuildWorkflow` (melewati image yang sudah ada, tidak menimpa) |
 | GitOps | layanan GitOps lama | `gitops_plan`/`GitopsWorkflow` (rencana saja sampai `GITOPS_WRITE=true`) |
 
@@ -183,8 +243,8 @@ Bug yang ditemukan dan diperbaiki dari uji ini:
 
 1. **UI.** Tampilkan daftar `/v1/pipelines` dan status per stage di dashboard (perlu token baca/akses gateway
    untuk UI).
-2. **Pilot.** Aktifkan `GITOPS_WRITE` di worker dan API dengan token bot, lalu pilot 2–3 repo lewat CLI/API.
-3. **Webhook doa.** Aktifkan webhook doa per repo, matikan pemicu lama untuk repo tersebut, dan pantau satu
-   minggu.
+2. **Mode tulis: aktif sejak 2026-12-23.** Sisa: pastikan token tulis milik akun bot.
+3. **Saklar per repo (v0.7.0): berjalan** (§4a). Perluas bertahap dan pantau tiap repo; webhook
+   doa sendiri (§4) tetap opsi bila receiver lama akan dipensiunkan.
 4. **Stage CD read-only** (`sync`/`rollout`): amati health dan sinkronisasi ArgoCD serta image live setelah PR
    di-merge, tanpa sync otomatis ke production.

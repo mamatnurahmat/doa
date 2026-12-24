@@ -2,8 +2,8 @@
 
 | | |
 |---|---|
-| Status | **v0.6.2**: build image, DevSecOps scan, update GitOps, dan pipeline end-to-end, semuanya sebagai workflow Temporal. Berjalan di cluster (API + worker build + worker scan) dan dipakai lewat CLI mode klien |
-| Tanggal | 2026-12-22 |
+| Status | **v0.9.1**: build image, DevSecOps scan, update GitOps, dan pipeline end-to-end sebagai workflow Temporal, ditambah pemantauan ArgoCD (hanya baca) dari CLI. Di cluster berjalan **0.8.1** (API + worker build + worker scan); 0.9.0 hanya menambah perintah CLI, sedangkan perbaikan nama image 0.9.1 baru berlaku di sana setelah worker dan API di-deploy ulang |
+| Tanggal | 2026-12-25 |
 | Pemilik | @mamatnurahmat |
 | Repo | https://github.com/mamatnurahmat/doa |
 | Dokumen terkait | [PRD-build.md](PRD-build.md) · [PRD-devsecops.md](PRD-devsecops.md) · [PRD-gitops.md](PRD-gitops.md) · [PRD-pipeline.md](PRD-pipeline.md) · [SECURITY.md](SECURITY.md) · [DEPLOY.md](DEPLOY.md) · [QUICKSTART.md](QUICKSTART.md) |
@@ -40,9 +40,9 @@ ditautkan di setiap bagian.
 `doa` adalah CLI Python yang menjalankan pekerjaan DevOps sebagai **workflow Temporal**. Awalnya doa
 menggantikan fungsi build `bq` (build-q). Sekarang doa menjalankan seluruh alur rilis sebuah commit:
 build image, scan keamanan, dan update tag image di repo GitOps, baik per langkah maupun sebagai satu
-pipeline.
+pipeline. Pemicunya bisa manual, API, atau push GitHub yang dialihkan dari pipeline lama per repo.
 
-Sifat yang sama di semua fitur:
+Sifat yang sama di semua fitur (kecuali `doa argocd`, yang membaca ArgoCD langsung tanpa workflow):
 
 | Sifat | Arti |
 |---|---|
@@ -50,7 +50,7 @@ Sifat yang sama di semua fitur:
 | **Durable** | Worker restart atau laptop tidur tidak menghilangkan pekerjaan; workflow lanjut saat worker hidup lagi. |
 | **Bisa diikuti** | `doa follow <id>`, `doa status <id>`, Temporal UI, atau HTTP API: langkah, log terakhir, hasil. |
 | **Idempoten per commit** | Workflow id dibentuk dari repo + tag/sha. Permintaan ganda menempel ke run yang sedang berjalan; image yang sudah ada tidak dibangun ulang. |
-| **Aman secara default** | Kredensial tidak pernah masuk history Temporal, argv, heartbeat, atau log. Penulisan ke repo GitOps mati sampai diaktifkan di server. PR GitOps tidak pernah di-merge oleh doa. |
+| **Aman secara default** | Kredensial tidak pernah masuk history Temporal, argv, heartbeat, atau log. Penulisan ke repo GitOps mati secara default dan hanya bisa diaktifkan di server. PR GitOps tidak pernah di-merge oleh doa. |
 | **Satu sumber konfigurasi** | `~/.doa/.env` (600) atau environment pod; bisa dimigrasi dari bq. |
 | **Dua cara pakai** | Mode langsung (CLI ↔ Temporal) atau mode klien (CLI ↔ HTTP API saja, tanpa token GitHub/Docker Hub di laptop). |
 
@@ -65,10 +65,14 @@ Sifat yang sama di semua fitur:
 | DevSecOps scan | `doa scan REPO REF`, `doa build --scan` | `DevSecOpsWorkflow` | v0.3.0 | Produksi tim |
 | Lokasi manifest GitOps | `doa gitops resolve REPO REF` | — (activity langsung) | v0.4.0 | Produksi tim (read-only) |
 | Rencana update GitOps | `doa gitops deploy … --dry-run` | — | v0.4.0 | Produksi tim (read-only) |
-| Update GitOps (push/PR) | `doa gitops deploy`, `doa build --deploy` | `GitopsWorkflow` | v0.5.0 | Siap, terkunci `GITOPS_WRITE=false` |
-| Pipeline end-to-end | `doa pipeline run REPO REF` | `PipelineWorkflow` | v0.6.0 | Opt-in, stage gitops = rencana |
+| Update GitOps (push/PR) | `doa gitops deploy`, `doa build --deploy` | `GitopsWorkflow` | v0.5.0 | Aktif di cluster sejak 2026-12-23 (`GITOPS_WRITE=true`); default kode tetap mati |
+| Pipeline end-to-end | `doa pipeline run REPO REF` | `PipelineWorkflow` | v0.6.0 | Dipakai tim; stage gitops membuat PR |
+| Relay dari pipeline lama (saklar engine per repo) | `POST /v1/pipelines/relay` | `PipelineWorkflow` | v0.7.0 | Aktif untuk repo yang dipindahkan |
+| Catatan status ke PocketBase | otomatis bila `STATUS_PB_URL` diisi | activity `mirror_pipeline` | v0.8.0 | Aktif di cluster |
 | Webhook GitHub → pipeline | `POST /v1/hooks/github` | `PipelineWorkflow` | v0.6.0 | Ada, nonaktif (tanpa secret) |
 | Perkiraan kuota Build Cloud | `doa quota` | — | v0.1 | Produksi tim |
+| Status ArgoCD (hanya baca) | `doa argocd app …` | — (REST API langsung) | v0.9.0 | Tersedia di CLI |
+| Login ArgoCD | `doa argocd login` | — | v0.9.0 | Tersedia di CLI |
 
 ## 2. Latar belakang & masalah
 
@@ -84,6 +88,7 @@ Sifat yang sama di semua fitur:
 | P8 | Update manifest GitOps lewat layanan terpisah yang rapuh | Satu layanan lambat menghentikan rilis semua repo |
 | P9 | Retry dan pembatalan pipeline dilakukan manual lewat beberapa UI | Pekerjaan berulang, kerja setengah jalan |
 | P10 | Build lama memakai build-arg kredensial dan provenance penuh | Token bisa tersimpan di metadata image |
+| P11 | Status setelah PR di-merge hanya terlihat di UI atau CLI ArgoCD yang perlu sesi login sendiri | Pemeriksaan hasil deploy terpisah dari alur rilis |
 
 ## 3. Tujuan & non-tujuan
 
@@ -100,11 +105,12 @@ Sifat yang sama di semua fitur:
 | G7 | Scan keamanan dengan gerbang opsional sebelum deploy | `DevSecOpsWorkflow`, `--fail-on` |
 | G8 | Update GitOps lewat PR/push yang dapat diaudit, tanpa merge otomatis | `GitopsWorkflow` |
 | G9 | Satu id untuk seluruh rilis satu commit: checkout → build → push → scan → gitops | `PipelineWorkflow` |
-| G10 | Bisa berjalan berdampingan dengan pipeline lama dan dipindah per repo | Isolasi, dedupe, webhook per repo |
+| G10 | Bisa berjalan berdampingan dengan pipeline lama dan dipindah per repo | Isolasi, dedupe, relay per repo (v0.7.0), status di dashboard yang sama (v0.8.0) |
+| G11 | Hasil deploy bisa diperiksa dari CLI yang sama tanpa hak mengubah cluster | `doa argocd app` dengan token read-only (v0.9.0) |
 
 **Non-tujuan**
 
-- Me-merge PR GitOps atau melakukan sync ArgoCD ke production secara otomatis.
+- Me-merge PR GitOps atau melakukan sync ArgoCD (`doa argocd` hanya baca).
 - Membuat tag git atau commit ke branch default repo aplikasi.
 - Menggantikan semua fungsi bq (TUI, MCP, sops, bootstrap manifest).
 - Deploy aplikasi frontend berbasis Docker Compose.
@@ -120,7 +126,9 @@ Sifat yang sama di semua fitur:
 | Security | Scan ulang commit tertentu dan lihat ringkasan temuan | `doa scan svc v1.2.3 --follow`, `doa scans` |
 | Tim | Melihat riwayat pipeline per repo | `doa pipelines --repo svc` |
 | Agent AI / otomasi | Memulai pekerjaan dan memantau lewat HTTP tanpa kredensial | `POST /v1/pipelines`, `GET /v1/pipelines/<id>` |
-| GitHub (fase berikutnya) | Push branch/tag memicu pipeline per repo | `POST /v1/hooks/github` |
+| DevOps engineer | Memastikan hasil deploy setelah PR di-merge | `doa argocd app wait APP`, `doa argocd app diff APP` |
+| Pipeline lama | Meneruskan push repo yang engine-nya `doa` | `POST /v1/pipelines/relay` |
+| GitHub (opsional) | Push branch/tag memicu pipeline langsung | `POST /v1/hooks/github` |
 
 ---
 
@@ -133,6 +141,7 @@ flowchart LR
   subgraph user["Pengguna"]
     cli["doa CLI<br/>(laptop / CI / agent)"]
     gh_hook["GitHub webhook<br/>(opsional)"]
+    old["Receiver pipeline lama<br/>(saklar engine per repo)"]
   end
 
   subgraph edge["Gateway (opsional)"]
@@ -154,10 +163,14 @@ flowchart LR
     rep["Repo laporan scan"]
     notif["Notifikasi"]
     gitops["Repo GitOps"]
+    spb["Status pipeline<br/>(PocketBase)"]
+    argo["ArgoCD API"]
   end
 
   cli -- "mode klien: HTTPS + Bearer" --> gw --> api
   gh_hook -. "HMAC" .-> gw
+  old -- "relay: token relay" --> gw
+  cli -- "doa argocd: HTTPS + token read-only" --> argo
   cli -- "mode langsung: gRPC (tunnel)" --> tf
   api -- gRPC --> tf
   tf <--> wb
@@ -167,6 +180,7 @@ flowchart LR
   wb --> hub
   wb --> map
   wb -- "PR / push (GITOPS_WRITE)" --> gitops
+  wb -. "best-effort" .-> spb
   ws --> ghapi
   ws --> hub
   ws --> rep
@@ -197,8 +211,10 @@ flowchart TB
 | `scan`, `scans` | ✔ | ✔ |
 | `gitops resolve`, `gitops deploy` | ✔ | ✔ |
 | `pipeline run/list/status/retry/cancel`, `pipelines` | ✔ | ✔ |
-| `worker`, `api`, `tunnel`, `doctor` | ✔ | — (dijalankan di server / mesin worker) |
+| `worker`, `api`, `tunnel` | ✔ | — (dijalankan di server / mesin worker) |
+| `doctor` | ✔ | ✔ (hanya memeriksa API, token API, dan ArgoCD) |
 | `config …` | ✔ | ✔ (file lokal) |
+| `argocd app …`, `argocd login` | ✔ | ✔ (langsung ke ArgoCD, tidak lewat `doa api`) |
 
 ### 5.3 Komponen deployment
 
@@ -223,7 +239,7 @@ flowchart LR
 | Komponen | Image | Task queue | Workflow & activity yang dijalankan |
 |---|---|---|---|
 | `doa api` | `doa:X.Y.Z` | — | Hanya client Temporal (start, query, cancel, list) + activity `gitops resolve/plan` dijalankan inline untuk rencana read-only |
-| `doa worker --role build` | `doa:X.Y.Z` | `TEMPORAL_TASK_QUEUE` (`build-release`) | `BuildWorkflow`, `GitopsWorkflow`, `PipelineWorkflow`; activity build, `gitops_update`, `gitops_plan` |
+| `doa worker --role build` | `doa:X.Y.Z` | `TEMPORAL_TASK_QUEUE` (`build-release`) | `BuildWorkflow`, `GitopsWorkflow`, `PipelineWorkflow`; activity build, `gitops_update`, `gitops_plan`, `mirror_pipeline` |
 | `doa worker --role scan` | `doa:X.Y.Z-scanner` | `TEMPORAL_SCAN_QUEUE` (`devsecops`) | `DevSecOpsWorkflow`; activity `resolve_scan`, `scan_source`, `scan_image`, `publish_report`, `cleanup_scan` |
 
 Image `-scanner` menambah Trivy, Semgrep, dan git di atas image dasar. Worker scan dipisah agar pemakaian
@@ -252,6 +268,7 @@ flowchart TB
   CLI2["doa scan"] --> S
   CLI3["doa gitops deploy"] --> G
   CLI4["doa pipeline run"] --> P
+  RLY["relay pipeline lama"] --> P
 ```
 
 Pipeline memakai **id child yang sama** dengan perintah per langkah. Bila `doa build svc v1.2.3` sudah berjalan,
@@ -304,7 +321,7 @@ menampilkan riwayat tanpa membuka history:
 | Build | `repo`, `ref`, `sha`, `image`, `mode`, `requested_by`, `trigger` (id induk bila child), `outcome` (`skipped`/`failed`/`quota`/`cancelled`; kosong = sukses), `detail`, `build_min`/`local_min` |
 | Scan | `kind=scan`, `repo`, `ref`, `sha`, `image`, `env`, `requested_by`, `outcome` (`scanned`/`gate-failed`/`skipped`), `critical`, `high`, `report_url` |
 | GitOps | `kind=gitops`, `repo`, `ref`, `sha`, `image`, `requested_by`, `outcome` (status 7.3), `detail`, `pr`, `commit` |
-| Pipeline | `kind=pipeline`, `repo`, `ref`, `sha`, `image`, `source` (`manual`/`api`/`hook`/`retry`), `requested_by`, `deploy_mode`, `request` (untuk retry), `retry_of`, `outcome`, ringkasan `stages`, `gitops`, `pr` |
+| Pipeline | `kind=pipeline`, `repo`, `ref`, `sha`, `image`, `source` (`manual`/`api`/`hook`/`retry`/`relay`), `requested_by`, `deploy_mode`, `request` (untuk retry), `retry_of`, `outcome`, ringkasan `stages`, `gitops`, `pr` |
 
 ### 6.5 Versioning (replay aman)
 
@@ -317,6 +334,7 @@ di-replay dengan jalur lama.
 | `doa-scan-child-v1` | 0.3.0 | `doa build --scan` sebagai child |
 | `doa-gitops-child-v1` | 0.5.0 | `doa build --deploy` sebagai child |
 | `doa-build-cancel-v1` | 0.6.1 | Cancel menunggu activity build benar-benar berhenti |
+| `doa-pipeline-mirror-v1` | 0.8.0 | Catatan status pipeline ke PocketBase |
 
 Aturan deploy: sebelum mengganti image worker, cek `workflow berjalan = 0` atau pastikan perubahan
 memakai marker baru.
@@ -335,6 +353,7 @@ memakai marker baru.
 | `publish_report` | 15 m | 2 m | 3× | — |
 | `gitops_plan` | 2 m | — | 3× | `GitopsRequestError`, `ConfigError` |
 | `gitops_update` | 3 m | — | 4× (10 dtk) | masalah rencana (lihat 7.3) |
+| `mirror_pipeline` | 45 dtk | — | 2× (2 dtk) | — (tidak pernah menggagalkan pipeline) |
 
 ### 6.7 Semantik pembatalan
 
@@ -399,6 +418,7 @@ flowchart TD
 | Aturan | Isi |
 |---|---|
 | `ref_id` | ref cocok `^v\d` → ref apa adanya; selain itu 7 karakter sha |
+| Nama image (0.9.1) | selalu `DOCKERHUB_ORG/<nama repo>`; `IMAGE` di `cicd.json` diabaikan karena sering berisi nama lama atau milik service lain. Versi 0.8.1 ke bawah masih memakai `IMAGE` |
 | `BRANCH` (build-arg) | `v*` → `production`; `develop`/`staging`/`sandbox` → sama; `development` di repo FE → `develop`; lainnya → `staging` |
 | Build-arg otomatis | `BRANCH`, `PORT`, `PORT2`, `PROJECT` dari `cicd.json`; `IMAGE_TAG=<tag>` untuk tag `v*` |
 | Build-arg dari pengguna | `--build-arg K=V`; nama mirip kredensial (`TOKEN`, `PASSWORD`, `SECRET`, …) ditolak |
@@ -537,6 +557,57 @@ sequenceDiagram
   end
 ```
 
+### 7.5 Catatan status ke PocketBase (v0.8.0) — rincian: [PRD-pipeline.md](PRD-pipeline.md) §4b
+
+Bila `STATUS_PB_URL` diisi, `PipelineWorkflow` menyalin statusnya ke tabel yang sudah dibaca dashboard pipeline
+lama, sehingga pipeline doa dan pipeline lama tampil di satu daftar.
+
+| Aturan | Isi |
+|---|---|
+| Waktu | saat build dimulai, setelah push, sebelum dan sesudah gitops, lalu di akhir; hanya stage yang berubah yang dikirim |
+| Record pipeline | `dedup_key = doa:<workflow id>`; `source` = `manual` / `action` / `webhook` sesuai asal pemicu |
+| Record stage | satu per stage, `source = doa`; stage yang dibatalkan dicatat `failed` |
+| Kegagalan | best-effort: PocketBase lambat atau mati tidak menggagalkan pipeline |
+| Sumber kebenaran | tetap Temporal; doa tidak membaca kembali tabel ini |
+
+### 7.6 ArgoCD (`doa argocd`, v0.9.0)
+
+Pemeriksaan harian ArgoCD lewat REST API dan token, tanpa binary `argocd`. Nama perintah mengikuti CLI asli.
+Fitur ini berjalan di mesin pemakai: tidak lewat Temporal maupun `doa api`.
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant U as Pengguna
+  participant D as doa CLI
+  participant B as Browser (SSO)
+  participant A as ArgoCD API
+
+  U->>D: doa argocd app list
+  D->>A: GET applications (token tersimpan)
+  alt token berlaku
+    A-->>D: daftar aplikasi
+  else kedaluwarsa / dicabut / kosong
+    D-->>U: tawarkan login ulang (hanya di terminal)
+    D->>B: buka login OIDC + PKCE
+    B-->>D: kode login ke localhost
+    D->>D: tukar kode menjadi sesi (di memori)
+    D->>A: terbitkan token DOA_ARGOCD_ACCOUNT
+    A-->>D: token baru, disimpan ke .env (600)
+    D->>A: ulangi perintah awal
+    A-->>D: daftar aplikasi
+  end
+  D-->>U: tabel atau JSON
+```
+
+| Aturan | Isi |
+|---|---|
+| Hanya baca | tidak ada `sync`, `delete`, atau perintah lain yang mengubah cluster; `--refresh` hanya meminta perbandingan ulang dengan git |
+| Token | hanya dipakai di mesin pemakai; URL wajib HTTPS; redirect ditolak |
+| Tanpa hak menerbitkan token | sesi login sendiri yang disimpan: umur lebih pendek, hak akses sama dengan pemakai |
+| Di skrip / CI | tidak ada pertanyaan; perintah gagal dengan petunjuk `doa argocd login` |
+| `diff` | hasil perbandingan server; data `Secret` dan env mirip kredensial disamarkan. `logs` tampil apa adanya |
+
 ---
 
 ## 8. Spesifikasi CLI
@@ -553,6 +624,7 @@ flowchart LR
   doa --> gop["gitops"] --> g1["resolve · deploy"]
   doa --> pip["pipeline"] --> p1["run · list · status · retry · cancel"]
   doa --> pips["pipelines"]
+  doa --> arg["argocd"] --> a1["login · app list/get/diff/history/logs/wait"]
   doa --> mon["follow · status · list"]
 ```
 
@@ -568,7 +640,7 @@ Global: `doa [-c KEY=VALUE]… [--env-file PATH] <perintah>`, `doa --version`. `
 | `config show` | nilai efektif + sumber (`default`/`file`/`env`/`cli`); rahasia `****** (n karakter)` | 0 |
 | `config set KEY=VALUE…` / `config set KEY` | ubah nilai; tanpa nilai → input tersembunyi; cadangan `.env.bak-<waktu>` | 0 |
 | `config path` | lokasi file | 0 |
-| `doctor` | izin file, key wajib, buildx cloud, docker CLI, token GitHub & Docker Hub (uji nyata), namespace Temporal | 0 semua ✔ / 1 |
+| `doctor` | izin file, key wajib, buildx cloud, docker CLI, token GitHub & Docker Hub (uji nyata), namespace Temporal; baris ArgoCD opsional (akun, umur token) dan tidak menggagalkan pemeriksaan | 0 semua ✔ / 1 |
 | `tunnel` | `kubectl port-forward` ke frontend Temporal dengan sambung ulang | berjalan terus |
 | `quota [--days N]` | perkiraan pemakaian Docker Build Cloud dari riwayat (default 7 hari), build terhenti kuota, link dashboard | 0 |
 
@@ -628,12 +700,26 @@ Contoh keluaran `doa pipeline run svc v1.2.3 --fail-on CRITICAL --follow`:
    ulangi (commit yang sama): doa pipeline retry pipe-svc-v1.2.3
 ```
 
-### 8.7 Exit code
+### 8.7 ArgoCD
+
+| Perintah | Opsi | Keterangan |
+|---|---|---|
+| `argocd login` | `--username U`, `--no-browser`, `--days N` (90) | SSO lewat browser, atau password akun lokal dengan `--username`; token disimpan ke `~/.doa/.env` |
+| `argocd app list` | `--context C`, `--project P`, `--oos` | sync, health, revision, context; `--oos` = belum Synced |
+| `argocd app get APP` | `--refresh`\|`--hard-refresh` | detail, kondisi error, resource bermasalah, image |
+| `argocd app diff APP` | — | beda live → git; exit 1 bila ada beda |
+| `argocd app history APP` | — | riwayat deploy |
+| `argocd app logs APP` | `--name N`, `--kind K`, `--container C`, `--tail N` | log pod |
+| `argocd app wait APP` | `--timeout S`, `--interval S` | tunggu Synced dan Healthy; exit 1 bila waktu habis |
+
+Semua perintah `app` mendukung `--json`.
+
+### 8.8 Exit code
 
 | Kode | Arti |
 |---|---|
 | 0 | perintah diterima / workflow sukses (dengan `--follow`) |
-| 1 | workflow gagal/dibatalkan (dengan `--follow`), gerbang scan gagal, validasi/konfigurasi gagal, HTTP 4xx/5xx di mode klien |
+| 1 | workflow gagal/dibatalkan (dengan `--follow`), gerbang scan gagal, validasi/konfigurasi gagal, HTTP 4xx/5xx di mode klien, `argocd app diff` menemukan beda, `argocd app wait` kehabisan waktu |
 | 2 | argumen tidak valid (argparse) |
 
 ---
@@ -645,7 +731,7 @@ Contoh keluaran `doa pipeline run svc v1.2.3 --fail-on CRITICAL --follow`:
 | Hal | Nilai |
 |---|---|
 | Implementasi | stdlib `ThreadingHTTPServer` + satu event loop asyncio di thread terpisah yang memegang client Temporal |
-| Auth | `Authorization: Bearer <token>`; token dari `API_TOKENS` (`nama:token,…`, min 16 karakter); nama dicatat sebagai `requested_by` |
+| Auth | `Authorization: Bearer <token>`; token dari `API_TOKENS` (`nama:token,…`, min 16 karakter); nama dicatat sebagai `requested_by`. Token bernama `relay` hanya diterima di `POST /v1/pipelines/relay` |
 | Batas body | 16 KiB (webhook 1 MiB) |
 | `limit` daftar | 1–50 (default 10) |
 | Klien tidak bisa menentukan | `gitops_write`, `scan_queue`, `skip`, `source` (diisi server) |
@@ -669,6 +755,7 @@ Contoh keluaran `doa pipeline run svc v1.2.3 --fail-on CRITICAL --follow`:
 | `GET /v1/pipelines/<id>` | — | status, `progress.stages`, `child` (progress + heartbeat child aktif), hasil/error | 400 (bukan `pipe-…`), 404 |
 | `POST /v1/pipelines/<id>/retry` | — | 202 run baru (`retry_of`) | 409 berjalan / sudah sukses / ref bergeser, 404 |
 | `POST /v1/pipelines/<id>/cancel` | — | 202 `{cancel_requested: true}` | 409 tidak berjalan, 404 |
+| `POST /v1/pipelines/relay` | `{repo, ref, sha?, author?, requested_by?, origin?, commit_msg?, delivery_id?, force?}` | 202 `started`/`running`, 200 `duplicate`/`skipped` | 400, 404 |
 | `POST /v1/hooks/github` | payload GitHub | 202 pipeline / 200 `{ignored}` | 404 nonaktif, 401 signature, 400 |
 
 ### 9.3 Kode status
@@ -678,7 +765,7 @@ Contoh keluaran `doa pipeline run svc v1.2.3 --fail-on CRITICAL --follow`:
 | 200 / 202 | sukses / workflow dimulai atau menempel ke run berjalan (`started=false`) |
 | 400 | input tidak valid (repo, ref, `fail_on`, mode, `limit`, id bukan prefix yang benar, build-arg kredensial) |
 | 401 | token tidak ada/salah; signature webhook salah |
-| 403 | penulisan GitOps diminta saat `GITOPS_WRITE=false` |
+| 403 | penulisan GitOps diminta saat `GITOPS_WRITE=false`; token `relay` dipakai di endpoint lain |
 | 404 | endpoint/workflow tidak ada; repo/ref tidak ditemukan; webhook nonaktif |
 | 409 | konflik status (retry/cancel tidak berlaku) |
 | 429 | dibatasi gateway (rate limit) |
@@ -711,10 +798,33 @@ sequenceDiagram
 Allow-list: `PIPELINE_HOOK_REPOS` (glob, kosong = tidak ada repo) dan `PIPELINE_HOOK_REFS` (default
 `develop,staging,sandbox,v*`). HMAC diverifikasi sebelum JSON di-parse.
 
-### 9.5 Gateway (contoh penerapan)
+### 9.5 Relay dari pipeline lama (v0.7.0) — rincian: [PRD-pipeline.md](PRD-pipeline.md) §4a
+
+Receiver webhook lama tetap menerima push GitHub, lalu meneruskan payload ke engine yang dipilih **per repo**.
+Tabel saklar dan pemetaan gateway berada di luar doa. Rollback satu repo cukup dengan mengubah tabel.
+
+```mermaid
+flowchart LR
+  gh["push GitHub / CI / dashboard"] --> rc["receiver pipeline lama"]
+  rc --> sw{"engine repo ini?"}
+  sw -- legacy --> old["pipeline lama"]
+  sw -- doa --> rl["POST /v1/pipelines/relay"]
+  rl --> mm{"main / master?"}
+  mm -- ya --> sk(["200 skipped"])
+  mm -- tidak --> dn{"commit ini sudah<br/>COMPLETED?"}
+  dn -- "ya, tanpa force" --> dp(["200 duplicate"])
+  dn -- tidak --> rn{"masih berjalan?"}
+  rn -- ya --> ru(["202 running"])
+  rn -- tidak --> st(["202 started<br/>PipelineWorkflow"])
+```
+
+`origin` (`manual` / `action` / `webhook`) dan `requested_by` (v0.8.1) hanya untuk catatan; keduanya tidak
+mengubah jalannya pipeline.
+
+### 9.6 Gateway (contoh penerapan)
 
 doa api bisa dipasang di belakang API gateway (contoh: KrakenD) dengan prefix `/doa/*` → `doa-api:80`.
-Penerapan tim memakai 16 route `/doa/*`:
+Penerapan tim saat v0.6 memakai 16 route `/doa/*` (belum termasuk jalur relay):
 - GET: 20 permintaan/detik.
 - POST: 30/menit total (`capacity` 30) dan 6/menit per token (kunci header `Authorization`).
 
@@ -737,7 +847,7 @@ flowchart LR
 | Izin | folder 700, file 600; setiap tulis membuat cadangan `.env.bak-<waktu>` (600) |
 | Validasi | key tidak dikenal ditolak; key wajib dicek `config show`, `doctor`, dan saat worker start |
 | Template | `config init` dan `.env.example` (nilai dummy; test memastikan semua key ada dan rahasia dummy) |
-| Section | `temporal`, `github`, `registry`, `build`, `runtime`, `api`, `devsecops`, `gitops`, `pipeline`. Sejak 0.6.0 `gitops` dan `pipeline` ikut ditulis `config set` (sebelumnya key `GITOPS_*` hilang saat tulis ulang) |
+| Section | `temporal`, `github`, `registry`, `build`, `runtime`, `api`, `devsecops`, `gitops`, `pipeline`, `argocd`. Sejak 0.6.0 `gitops` dan `pipeline` ikut ditulis `config set` (sebelumnya key `GITOPS_*` hilang saat tulis ulang). `config set` dan `migrate` membuang key yang belum dikenal versinya, jadi pakai versi yang sama atau lebih baru |
 
 ### 10.2 Daftar key
 
@@ -800,6 +910,15 @@ flowchart LR
 | PIPELINE_HOOK_SECRET | | | ✔ | secret webhook; kosong/dummy = webhook nonaktif |
 | PIPELINE_HOOK_REPOS | | | | glob repo yang boleh dipicu (kosong = tidak ada) |
 | PIPELINE_HOOK_REFS | develop,staging,sandbox,v* | | | ref yang memicu |
+| STATUS_PB_URL | | | | PocketBase untuk catatan status (kosong = tidak dicatat) |
+| STATUS_PB_TRIGGERS / STATUS_PB_STAGES | pipeline_trigger / pipeline_stage | | | collection record pipeline / stage |
+| STATUS_PB_IDENTITY / STATUS_PB_AUTH_COLLECTION | – / _superusers | | | akun PocketBase bila perlu login |
+| STATUS_PB_PASSWORD | | | ✔ | password akun tersebut |
+| **argocd** | | | | |
+| DOA_ARGOCD_URL | | | | URL ArgoCD termasuk sub-path |
+| DOA_ARGOCD_IN_CLUSTER | in-cluster | | | nama context cluster tempat ArgoCD berjalan |
+| DOA_ARGOCD_ACCOUNT | | | | akun read-only yang tokennya diterbitkan `doa argocd login` |
+| DOA_ARGOCD_TOKEN | | | ✔ | token API, diisi `doa argocd login` |
 
 ### 10.3 Migrasi dari bq
 
@@ -860,6 +979,8 @@ flowchart LR
 | GitOps | Tulis hanya bila `GITOPS_WRITE=true` di server; klien API tidak bisa menyalakannya; tidak pernah merge; pengaman downgrade; token terpisah `GITOPS_TOKEN` |
 | API | Bearer min 16 karakter; nama token dicatat sebagai peminta; validasi nama repo/ref; batas body; rate limit di gateway |
 | Webhook | HMAC-SHA256 diverifikasi sebelum parse; nonaktif bila secret kosong/dummy; allow-list repo & ref |
+| Relay | token khusus bernama `relay` hanya bisa memulai pipeline lewat satu endpoint; mode tulis tetap ditentukan server |
+| ArgoCD | token read-only, hanya di mesin pemakai; HTTPS wajib, redirect ditolak; login memakai PKCE, `state`, dan `nonce`; password SSO tidak melewati doa |
 | Repo publik | `.env*` (kecuali `.env.example` dummy) dan `*.bak-*` di-ignore; test memastikan `.env.example` hanya dummy |
 
 Rincian mode aman build: [SECURITY.md](SECURITY.md).
@@ -878,6 +999,8 @@ Rincian mode aman build: [SECURITY.md](SECURITY.md).
 | Log build | `~/.doa/logs/<workflow-id>/<run-id>.log` (worker), juga stdout pod bila `DOA_LOG_STDOUT=true` |
 | Heartbeat build | tiap 5 dtk: langkah buildx, jumlah baris, durasi, 5 baris terakhir |
 | `/healthz` | versi yang berjalan |
+| Dashboard pipeline lama | pipeline doa ikut tampil bila `STATUS_PB_URL` diisi (7.5) |
+| `doa argocd app` | sync, health, diff, dan log setelah PR di-merge |
 
 ### 12.2 Rilis versi doa
 
@@ -901,9 +1024,12 @@ Panduan pemasangan: [DEPLOY.md](DEPLOY.md). Namespace Temporal dibuat sekali:
 ```mermaid
 flowchart TB
   push["push branch / tag ke GitHub"]
-  push --> old["Webhook pipeline lama<br/>(service webhook → CI runner → layanan GitOps)"]
-  push -. "fase 3: per repo" .-> hook["doa /v1/hooks/github"]
+  push --> rc["Receiver webhook lama"] --> sw{"saklar engine<br/>per repo"}
+  sw -- legacy --> old["Pipeline lama<br/>(CI runner → layanan GitOps)"]
+  sw -- doa --> rl["doa /v1/pipelines/relay"]
+  push -. "opsional" .-> hook["doa /v1/hooks/github"]
   man["doa pipeline run / API"] --> P["PipelineWorkflow"]
+  rl --> P
   hook -.-> P
   old --> img[("tag image di registry")]
   P --> img
@@ -913,20 +1039,23 @@ flowchart TB
 
 | Prinsip | Penerapan |
 |---|---|
-| Tidak membaca/menulis state pipeline lama | doa tidak memakai tabel status, runner CI, atau layanan GitOps lama |
+| Tidak bergantung pada pipeline lama | doa tidak memakai runner CI atau layanan GitOps lama; tabel status hanya ditulisi salinan (7.5), dengan kunci `doa:` agar tidak bentrok |
 | Tidak ada kerja ganda di doa | id per commit; image yang sudah ada dilewati; PR yang sama dikenali `pr-exists` |
 | Satu sumber mapping | mapping GitOps yang sama dengan pipeline lama (dibaca saja) |
-| Batas yang diketahui | Bila pemicu lama dan doa sama-sama berjalan untuk tag baru, keduanya bisa membangun tag yang sama; push terakhir yang tersimpan. Saat pilot, matikan pemicu lama per repo |
+| Batas yang diketahui | Bila pemicu lama dan doa sama-sama berjalan untuk tag baru, keduanya bisa membangun tag yang sama; push terakhir yang tersimpan. Repo ber-engine `doa` di saklar tidak diteruskan ke pipeline lama |
 
 Fase migrasi:
 
 | Fase | Isi | Status |
 |---|---|---|
-| 1 | Pipeline opt-in lewat CLI/API, stage gitops = rencana | **Berjalan (v0.6.x)** |
-| 2 | Token bot + `GITOPS_WRITE=true`; pilot 2–3 repo lewat CLI/API | Menunggu keputusan |
-| 3 | Webhook doa per repo (secret + allow-list + rute gateway); matikan pemicu lama repo tersebut | Menunggu |
-| 4 | Stage CD read-only: pantau sync & health ArgoCD setelah PR di-merge (tanpa sync otomatis production) | Rencana |
-| 5 | Tampilan UI pipeline dari `/v1/pipelines` | Rencana |
+| 1 | Pipeline opt-in lewat CLI/API | **Selesai (v0.6)** |
+| 2 | `GITOPS_WRITE=true`: stage gitops membuat PR | **Berjalan sejak 2026-12-23**; kepemilikan token tulis oleh akun bot perlu dipastikan |
+| 3 | Pindah per repo lewat relay (v0.7.0), status di dashboard yang sama (v0.8.0) | **Berjalan**; webhook doa sendiri tetap nonaktif |
+| 4 | Pantau sync & health ArgoCD setelah PR di-merge | **Sebagian**: manual lewat `doa argocd app wait` (v0.9.0); belum menjadi stage pipeline |
+| 5 | Tampilan UI | **Sebagian**: lewat dashboard pipeline lama (7.5); UI langsung dari `/v1/pipelines` masih rencana |
+
+Pemakaian relay pada 2026-12-23 (hari pertama): 17 run, 15 sukses dan 2 gagal. Satu gagal di build aplikasi;
+satu lagi gagal `no-match` karena `IMAGE` di `cicd.json` menunjuk service lain, yang diperbaiki di 0.9.1.
 
 ---
 
@@ -934,10 +1063,12 @@ Fase migrasi:
 
 ### 14.1 Test otomatis
 
-116 test (`uv run --group dev pytest`):
-- **Unit murni**: aturan ref, argv build, mode aman, klasifikasi error, ringkasan scan & gerbang, mapping & rencana gitops, parser webhook & HMAC, konfigurasi.
+162 test (`uv run --group dev pytest`):
+- **Unit murni**: aturan ref, argv build, mode aman, klasifikasi error, ringkasan scan & gerbang, mapping & rencana gitops, parser webhook & HMAC, konfigurasi, nama image.
 - **API**: route, kode status, auth, webhook dengan header; ops palsu.
 - **CLI mode klien**: build, follow, list, pipeline run/follow/list/retry/cancel.
+- **Relay & catatan status**: dedup, token sempit, pemetaan record, PocketBase gagal.
+- **ArgoCD**: ringkasan, diff dan penyamaran nilai, umur token, serta login terhadap server OIDC tiruan (PKCE, `state`, `nonce`, token dicabut, akun lokal).
 - **Workflow di server uji Temporal** (`WorkflowEnvironment.start_time_skipping`), dengan child/activity palsu:
   - jalur cache, build gagal, branch tanpa rute
   - gerbang scan, scan non-fatal, scanner gagal (semua / sebagian)
@@ -987,6 +1118,18 @@ scan memakai worker scan sementara di queue uji tanpa laporan/notifikasi:
 | E9 | Pipeline lama tidak terganggu | ✔ pod tidak restart, CI runner tetap sukses |
 | E10 | Repo nyata dengan tag baru (commit kosong, tree identik) | ✔ build 79 dtk + push; image hasil dicek bersih dari token |
 
+**v0.7–v0.8 (relay & catatan status)**: test otomatis dan uji integrasi ke PocketBase lokal; pemakaian nyata di
+cluster diringkas di bagian 13.
+
+**v0.9 (ArgoCD)**: uji 2026-12-25 terhadap ArgoCD nyata, tanpa mengubah aplikasi:
+
+| # | Kriteria | Hasil |
+|---|---|---|
+| R1 | `app list` sama dengan CLI asli | ✔ 30 aplikasi: project, sync, health, revision |
+| R2 | `get`, `diff`, `history`, `logs`, `wait` berjalan | ✔ |
+| R3 | Token kedaluwarsa / tidak sah memberi petunjuk login | ✔ |
+| R4 | Login menerbitkan token read-only | ✔ hak sync ditolak ArgoCD |
+
 ### 14.3 Bug yang ditemukan lewat pengujian
 
 | Versi | Bug | Perbaikan |
@@ -996,6 +1139,9 @@ scan memakai worker scan sementara di queue uji tanpa laporan/notifikasi:
 | 0.6.0 | Pipeline yang dibatalkan saat menunggu child tercatat sukses | deteksi `ChildWorkflowError` + `CancelledError` |
 | 0.6.1 | Cancel build terlambat ±60 dtk → image tetap ter-push | heartbeat throttle 5 dtk + `WAIT_CANCELLATION_COMPLETED` |
 | 0.6.2 | Gerbang scan gagal-terbuka saat scanner gagal | `evaluate_gate(…, scanners)` gagal-tertutup |
+| 0.8.0 | PocketBase menolak durasi desimal | durasi dibulatkan |
+| 0.8.1 | Semua relay tercatat `webhook`, termasuk pemicu manual | field `origin` |
+| 0.9.1 | `IMAGE` di `cicd.json` milik service lain → image salah nama, gitops `no-match` | nama image selalu nama repo |
 
 ---
 
@@ -1008,13 +1154,16 @@ scan memakai worker scan sementara di queue uji tanpa laporan/notifikasi:
 | Token kedaluwarsa | `doa doctor` menguji token nyata; satu sumber konfigurasi |
 | Kuota/biaya Docker Build Cloud | Lewati build bila tag ada; `QuotaExceeded` tidak di-retry; `doa quota`; mode lokal |
 | Rebuild menimpa digest tag yang dipakai | Hanya dengan `--rebuild`; digest sebelum/sesudah dicatat |
-| Build ganda saat pemicu lama & doa aktif bersamaan | Matikan pemicu lama per repo saat pilot (fase 3) |
-| Penulisan GitOps tidak sengaja | `GITOPS_WRITE` default mati di server; klien tidak bisa menyalakan; PR tidak pernah di-merge |
+| Build ganda saat pemicu lama & doa aktif bersamaan | Saklar engine per repo: satu repo hanya diteruskan ke satu engine |
+| Penulisan GitOps tidak sengaja | `GITOPS_WRITE` default mati; klien tidak bisa menyalakan; doa tidak pernah me-merge PR. Rute mode push menulis langsung ke branch, jadi periksa mode di mapping sebelum memindahkan repo |
 | Temuan scan tidak lengkap terlihat "bersih" | Gerbang gagal-tertutup; stage scan menandai scanner gagal |
 | Retensi history 7 hari | Log lokal & laporan scan tetap; perpanjang retensi bila perlu audit |
 | Perubahan kode workflow merusak replay | `workflow.patched`; deploy saat 0 workflow berjalan |
 | Semgrep memakai memori besar | Worker scan terpisah dengan limit sendiri, concurrency 2 |
 | Mapping GitOps basi / layanan mapping lambat | Cache TTL 60 dtk; `no-route` terlihat jelas di rencana; `GITOPS_DEAD_REPOS` |
+| Nama image berubah setelah 0.9.1 untuk repo yang `IMAGE`-nya berbeda | Cek manifest GitOps memakai nama repo sebelum deploy 0.9.1 ke cluster |
+| Temuan CRITICAL tetap menghasilkan PR | Relay tidak memakai gerbang (`fail_on` kosong); hasil scan perlu dilihat saat review PR |
+| Token ArgoCD di laptop bocor | Akun read-only, berkas 600, masa berlaku 90 hari |
 
 ## 16. Keputusan terbuka
 
@@ -1023,10 +1172,12 @@ scan memakai worker scan sementara di queue uji tanpa laporan/notifikasi:
 | K1 | ReleaseWorkflow (doa membuat tag) | Digantikan `PipelineWorkflow`; pembuatan tag tetap manual/CI |
 | K2 | Lokasi worker permanen | **Terjawab**: pod di cluster; sisa: ganti token pribadi dengan akun service/bot |
 | K3 | Retensi namespace (7 vs 30 hari) | Terbuka |
-| K4 | Kapan scan pindah penuh ke doa dan pipeline DevSecOps lama dimatikan | Terbuka (ikut fase 3) |
-| K5 | Akun bot & aktivasi `GITOPS_WRITE` | Menunggu keputusan |
-| K6 | Repo pilot pipeline & aktivasi webhook per repo | Menunggu keputusan |
+| K4 | Kapan scan pindah penuh ke doa dan pipeline DevSecOps lama dimatikan | Terbuka |
+| K5 | Akun bot & aktivasi `GITOPS_WRITE` | **Aktif** di cluster; sisa: pastikan token tulis milik akun bot |
+| K6 | Repo pilot pipeline & pemicu per repo | **Terjawab**: relay lewat saklar engine; webhook doa tetap opsional |
 | K7 | Akses baca UI ke `/v1/pipelines` (token baca terpisah?) | Terbuka |
+| K8 | Gerbang scan (`fail_on`) untuk pipeline dari relay | Terbuka |
+| K9 | Jadwal deploy 0.9.1 ke cluster | Terbuka |
 
 ## 17. Roadmap & riwayat versi
 
@@ -1045,7 +1196,12 @@ scan memakai worker scan sementara di queue uji tanpa laporan/notifikasi:
 | v0.6.0 | `PipelineWorkflow`: pipeline end-to-end native Temporal; `doa pipeline …`, `/v1/pipelines*`, webhook opsional |
 | v0.6.1 | Cancel build menghentikan buildx sebelum push; child build `CANCELED` |
 | v0.6.2 | Gerbang scan gagal-tertutup; stage scan menandai scanner gagal |
-| berikutnya | Fase 2–5 di bagian 13: pilot tulis GitOps, webhook per repo, stage CD read-only, UI pipeline; integrasi agent (MCP/skill) |
+| v0.7.0 | `POST /v1/pipelines/relay`: saklar engine per repo, dedup commit yang sudah sukses, token sempit `relay` |
+| v0.8.0 | Catatan status pipeline ke PocketBase (`STATUS_PB_*`), best-effort |
+| v0.8.1 | Relay mencatat asal (`origin`) dan identitas pemicu |
+| v0.9.0 | `doa argocd app` (hanya baca) dan `doa argocd login` |
+| v0.9.1 | Nama image selalu nama repo; `IMAGE` di `cicd.json` diabaikan |
+| berikutnya | Deploy 0.9.1 ke cluster; perluasan repo lewat relay; stage CD read-only di pipeline; UI dari `/v1/pipelines`; integrasi agent (MCP/skill) |
 
 ## 18. Glosarium
 
@@ -1061,5 +1217,7 @@ scan memakai worker scan sementara di queue uji tanpa laporan/notifikasi:
 | `workflow.patched` | Penanda versi agar run lama di-replay dengan logika lama |
 | Gerbang (`fail_on`) | Ambang temuan scan yang menggagalkan workflow/pipeline |
 | Mapping GitOps | Data `src_repo + src_ref → repo GitOps, branch, file, namespace, mode` |
+| Relay | Penerusan push dari receiver pipeline lama ke doa untuk repo yang dipilih |
+| Saklar engine | Tabel di luar doa: repo → `legacy` atau `doa` |
 | Mode klien | CLI yang hanya bicara ke `doa api` lewat HTTPS |
 | Pipeline lama | Rantai webhook → CI runner → layanan GitOps yang sudah ada sebelum doa |

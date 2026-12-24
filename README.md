@@ -8,6 +8,8 @@ diikuti dari mana saja memakai **workflow id**. Fitur berikutnya:
 - **0.3.0** — **DevSecOps scan** (Trivy fs + image, Semgrep → laporan Markdown, notifikasi, hook)
 - **0.4–0.5** — **update tag image di repo GitOps** (rencana, PR/push, tidak pernah merge)
 - **0.6** — **pipeline end-to-end** checkout → build → push → scan → gitops dalam satu workflow
+- **0.7–0.8** — **relay per repo** dari pipeline lama dan catatan status ke PocketBase
+- **0.9** — **status ArgoCD** (hanya baca) dan login SSO dari CLI
 
 - Konfigurasi **inline satu file**: `~/.doa/.env` (chmod 600), override sekali jalan `doa -c KEY=VALUE …`
 - **Migrasi** dari bq: `doa config migrate --from-bq`
@@ -28,7 +30,7 @@ Dokumentasi:
   [docs/PRD-devsecops.md](docs/PRD-devsecops.md).
 - Update GitOps (`doa gitops resolve|deploy`, `doa build --deploy`, `/v1/gitops`):
   [docs/PRD-gitops.md](docs/PRD-gitops.md).
-- Pipeline end-to-end (`doa pipeline run|list|status|retry|cancel`, `/v1/pipelines`, webhook):
+- Pipeline end-to-end (`doa pipeline run|list|status|retry|cancel`, `/v1/pipelines`, relay, webhook):
   [docs/PRD-pipeline.md](docs/PRD-pipeline.md).
 
 ### Dua cara memakai doa
@@ -151,6 +153,45 @@ doa tidak pernah me-merge PR. Rincian dan hasil uji: [docs/PRD-gitops.md](docs/P
 - **Webhook GitHub (`POST /v1/hooks/github`):** tersedia tetapi nonaktif selama `PIPELINE_HOOK_SECRET` kosong.
 
 Rincian: [docs/PRD-pipeline.md](docs/PRD-pipeline.md).
+
+## ArgoCD
+
+`doa argocd app …` membaca ArgoCD langsung lewat REST API dan token, tanpa binary `argocd` atau sesi login.
+Nama perintahnya mengikuti CLI asli.
+
+```bash
+doa config set DOA_ARGOCD_URL=https://<host>/argocd
+doa config set DOA_ARGOCD_ACCOUNT=<akun-readonly>  # opsional, lihat "Login dan token kedaluwarsa"
+doa argocd login                                 # SSO lewat browser; token disimpan otomatis
+
+doa argocd app list --context dev             # juga --project P, --oos (yang belum Synced)
+doa argocd app get APP --refresh                 # detail, kondisi error, resource bermasalah
+doa argocd app diff APP                          # beda live → git; exit 1 bila ada beda
+doa argocd app history APP
+doa argocd app logs APP --name DEPLOYMENT --tail 50
+doa argocd app wait APP --timeout 300            # exit 1 bila belum Synced dan Healthy
+```
+
+- **Hanya baca.** Tidak ada `sync`, `delete`, atau perintah lain yang mengubah cluster; `--refresh` hanya meminta
+  ArgoCD membandingkan ulang dengan git (pada app auto-sync, hal ini bisa mempercepat sync yang memang tertunda).
+- **Token tetap di mesin ini:** tidak dikirim ke Temporal atau `doa api`. URL wajib HTTPS dan redirect ditolak.
+- **Nilai rahasia disamarkan** di `diff`: data `Secret` dan env bernama mirip kredensial. `logs` tampil apa adanya.
+- `diff` memakai hasil server, sejalan dengan status Synced. CLI asli menghitung ulang di klien, sehingga bisa
+  menampilkan anotasi `tracking-id` yang diabaikan server.
+- Semua perintah `app` mendukung `--json`. Umur token terlihat di `doa doctor`; peringatan muncul 7 hari sebelum habis.
+
+### Login dan token kedaluwarsa
+
+Saat token kedaluwarsa atau dicabut, perintah di terminal menawarkan login ulang lalu mengulang dirinya sendiri.
+Di skrip atau CI tidak ada pertanyaan: perintah gagal dengan petunjuk menjalankan `doa argocd login`.
+
+1. Browser membuka halaman SSO ArgoCD (OIDC + PKCE, callback `localhost:8085`). Password tidak melewati `doa`.
+2. Bila `DOA_ARGOCD_ACCOUNT` diisi dan Anda berhak (`accounts, update`), sesi itu dipakai sekali untuk menerbitkan
+   token akun tersebut (90 hari, ubah dengan `--days`), lalu dibuang.
+3. Bila tidak, sesi login Anda sendiri yang disimpan: umurnya lebih pendek dan hak aksesnya sama dengan Anda.
+
+`doa argocd login --username <akun-lokal>` memakai password lokal bila SSO mati; `--no-browser` hanya mencetak URL.
+Token lama yang belum kedaluwarsa tidak dicabut otomatis.
 
 ## Pengembangan
 
