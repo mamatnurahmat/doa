@@ -291,7 +291,7 @@ Aturan yang sama dengan bq:
 
 | Aturan | Nilai |
 |---|---|
-| Tag image | `ref_id` = REF bila cocok `^v\d`, selain itu `sha[:7]`; image = `DOCKERHUB_ORG/IMAGE:ref_id` dengan IMAGE dari cicd.json atau nama repo |
+| Tag image | `ref_id` = REF bila cocok `^v\d`, selain itu `sha[:7]`; image = `DOCKERHUB_ORG/<nama repo>:ref_id` (sejak 0.9.1 selalu nama repo, sama dengan Tekton; `IMAGE` di cicd.json diabaikan karena sering nama lama/milik service lain) |
 | BRANCH | `v*` → production · develop/staging/sandbox → sama · `development` pada repo yang cocok FE_REPO_MATCH → develop · lainnya → staging |
 | Build-arg | BRANCH, PORT, PORT2, PROJECT (dari cicd.json bila ada), `IMAGE_TAG=<tag>` untuk ref tag `v*` (0.3.2, kecuali user mengirim IMAGE_TAG sendiri), lalu `--build-arg` tambahan. **Tidak ada build-arg kredensial** (mode aman, [SECURITY.md](SECURITY.md)): kredensial hanya BuildKit secret |
 

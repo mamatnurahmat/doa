@@ -57,8 +57,8 @@ flowchart LR
   H -- tidak --> WR[would-pr]
 ```
 
-- Tag image default mengikuti `doa build`: tag `v*` apa adanya, branch → sha7 HEAD; nama image dari
-  `cicd.json` `IMAGE` atau nama repo. `--tag` menimpa tag.
+- Tag image default mengikuti `doa build`: tag `v*` apa adanya, branch → sha7 HEAD; nama image = nama
+  repo (sejak 0.9.1; `IMAGE` di cicd.json diabaikan). `--tag` menimpa tag.
 - Pola manifest: `image: <org>/<nama>:<tag>` (deployment) dan `newTag` di blok kustomize `images:`; image lain
   (sidecar) tidak disentuh.
 - **Pengaman downgrade**: tag semver lebih lama dari yang sedang dipakai (akhiran sama, mis. `-sls`) → status

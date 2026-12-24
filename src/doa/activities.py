@@ -61,7 +61,10 @@ def resolve_source_sync(req: BuildRequest) -> SourceInfo:
     sha = remote.commit_sha(full, req.ref)
     cicd, path = remote.read_cicd(full, sha)
     rid = remote.ref_id(req.ref, sha)
-    image_name = str(cicd.get("IMAGE") or repo)
+    # Nama image = nama repo, sama dengan pipeline Tekton (`.image-name = $REPO`) dan manifest GitOps.
+    # `IMAGE` di cicd.json sering nama lama atau milik service lain, jadi tidak dipakai:
+    # memakainya bisa menimpa image service lain di registry dan membuat stage gitops no-match.
+    image_name = repo
     return SourceInfo(
         full_repo=full, repo=repo, ref=req.ref, sha=sha, ref_id=rid,
         branch_env=remote.env_from_ref(req.ref, repo, s.fe_repo_match),
