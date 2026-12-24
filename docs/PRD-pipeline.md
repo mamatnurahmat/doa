@@ -1,6 +1,6 @@
 # PRD — doa pipeline (CI/CD end-to-end native Temporal)
 
-Status: **v0.8.1**, fase 1 (opt-in, manual/API) + relay dari pipeline lama lewat saklar engine per repo (§4a) + catatan status ke PocketBase (§4b). Dokumen ini menjelaskan `PipelineWorkflow`. Workflow ini menjalankan
+Status: **v0.8.1**, dipakai tim: manual/API, stage gitops membuat PR (`GITOPS_WRITE` aktif di cluster sejak 2026-12-23), relay dari pipeline lama lewat saklar engine per repo (§4a), dan catatan status ke PocketBase (§4b). Dokumen ini menjelaskan `PipelineWorkflow`. Workflow ini menjalankan
 seluruh alur CI/CD sebagai satu workflow Temporal: checkout → build → push → scan → gitops.
 
 ## 1. Latar belakang & tujuan
@@ -243,8 +243,8 @@ Bug yang ditemukan dan diperbaiki dari uji ini:
 
 1. **UI.** Tampilkan daftar `/v1/pipelines` dan status per stage di dashboard (perlu token baca/akses gateway
    untuk UI).
-2. **Pilot.** Aktifkan `GITOPS_WRITE` di worker dan API dengan token bot, lalu pilot 2–3 repo lewat CLI/API.
-3. **Saklar per repo (v0.7.0).** Pindahkan repo pilot lewat saklar engine (§4a) dan pantau satu minggu; webhook
+2. **Mode tulis: aktif sejak 2026-12-23.** Sisa: pastikan token tulis milik akun bot.
+3. **Saklar per repo (v0.7.0): berjalan** (§4a). Perluas bertahap dan pantau tiap repo; webhook
    doa sendiri (§4) tetap opsi bila receiver lama akan dipensiunkan.
 4. **Stage CD read-only** (`sync`/`rollout`): amati health dan sinkronisasi ArgoCD serta image live setelah PR
    di-merge, tanpa sync otomatis ke production.

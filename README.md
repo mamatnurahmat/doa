@@ -3,8 +3,13 @@
 `doa` adalah CLI untuk **build & release image container lewat Temporal workflow**.
 Versi awal menggantikan perintah build `bq` (build-q) `bq <repo> <ref> --remote --cloud [--rebuild]`:
 hasil image dan argumen buildx sama, tetapi build berjalan **async**, **durable**, dan bisa
-diikuti dari mana saja memakai **workflow id**. Sejak 0.3.0 doa juga menjalankan **DevSecOps scan**
-(Trivy fs + image, Semgrep → laporan Markdown, notifikasi, hook) sebagai workflow terpisah.
+diikuti dari mana saja memakai **workflow id**. Fitur berikutnya:
+
+- **0.3.0** — **DevSecOps scan** (Trivy fs + image, Semgrep → laporan Markdown, notifikasi, hook)
+- **0.4–0.5** — **update tag image di repo GitOps** (rencana, PR/push, tidak pernah merge)
+- **0.6** — **pipeline end-to-end** checkout → build → push → scan → gitops dalam satu workflow
+- **0.7–0.8** — **relay per repo** dari pipeline lama dan catatan status ke PocketBase
+- **0.9** — **status ArgoCD** (hanya baca) dan login SSO dari CLI
 
 - Konfigurasi **inline satu file**: `~/.doa/.env` (chmod 600), override sekali jalan `doa -c KEY=VALUE …`
 - **Migrasi** dari bq: `doa config migrate --from-bq`
@@ -14,7 +19,8 @@ Dokumentasi:
 
 - **Baru pertama kali?** Ikuti [docs/QUICKSTART.md](docs/QUICKSTART.md): pemasangan langkah demi langkah
   untuk macOS, Windows, dan Linux.
-- Spesifikasi produk: [docs/PRD.md](docs/PRD.md).
+- **Spesifikasi produk lengkap** (arsitektur, semua perintah CLI, HTTP API & webhook, konfigurasi, keamanan,
+  operasi, pengujian, roadmap, beserta diagram): [docs/PRD.md](docs/PRD.md).
 - Rincian proses `doa build` beserta diagram workflow: [docs/PRD-build.md](docs/PRD-build.md).
 - Worker & API di Kubernetes, plus CLI mode klien (cukup `DOA_API_URL` + `DOA_API_TOKEN`):
   [docs/DEPLOY.md](docs/DEPLOY.md).
@@ -22,6 +28,10 @@ Dokumentasi:
   [docs/SECURITY.md](docs/SECURITY.md).
 - DevSecOps scan (`doa scan`, `doa build --scan`, `/v1/scans`) beserta diagram:
   [docs/PRD-devsecops.md](docs/PRD-devsecops.md).
+- Update GitOps (`doa gitops resolve|deploy`, `doa build --deploy`, `/v1/gitops`):
+  [docs/PRD-gitops.md](docs/PRD-gitops.md).
+- Pipeline end-to-end (`doa pipeline run|list|status|retry|cancel`, `/v1/pipelines`, relay, webhook):
+  [docs/PRD-pipeline.md](docs/PRD-pipeline.md).
 
 ### Dua cara memakai doa
 
